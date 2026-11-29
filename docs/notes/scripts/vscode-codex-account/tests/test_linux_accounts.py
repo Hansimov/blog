@@ -1,5 +1,4 @@
 import base64
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -135,6 +134,25 @@ class LinuxAccountTest(unittest.TestCase):
         self.assertIsNone(self.rpc(other, "initialize"))
         self.assertNotEqual(other.wait(timeout=5), 0)
         self.assertEqual(self.original.read_bytes(), self.snapshot)
+
+    def test_live_record_requires_a_matching_native_reply_after_account_changes(self):
+        sys.path.insert(0, str(SOURCE))
+        self.addCleanup(sys.path.remove, str(SOURCE))
+        import linux_windows
+
+        with linux_windows.track(self.root, os.getpid()) as tracker:
+            tracker.record(FIRST)
+            self.assertEqual(json.loads(tracker.path.read_bytes()), FIRST)
+            tracker.from_editor(b'{"method":"account/login/start","id":11}')
+            self.assertIsNone(json.loads(tracker.path.read_bytes()))
+            tracker.from_editor(b'{"method":"account/read","id":12}')
+            reply = {"id": 13, "result": {"account": {"email": SECOND, "type": "chatgpt"}}}
+            tracker.from_native(json.dumps(reply).encode())
+            self.assertIsNone(json.loads(tracker.path.read_bytes()))
+            reply["id"] = 12
+            tracker.from_native(json.dumps(reply).encode())
+            self.assertEqual(json.loads(tracker.path.read_bytes()), SECOND)
+        self.assertFalse(tracker.path.exists())
 
 
 if __name__ == "__main__":
