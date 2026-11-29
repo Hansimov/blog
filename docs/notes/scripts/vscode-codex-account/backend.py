@@ -1,6 +1,6 @@
 """Start the bundled stdio app-server in the shared home with a window-local login."""
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -13,10 +13,11 @@ import uuid
 
 # The installer invokes Python in isolated mode. Only load our installed siblings.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import account
-import history
-from release_channel import serve_releases
 from thread_control import ThreadControl
+if os.name == "nt":
+    import account
+    import history
+    from release_channel import serve_releases
 
 
 def encode(message):
@@ -76,7 +77,7 @@ def claims(jwt):
     return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
 
 
-def login_tokens(exe, slot, previous=None):
+def login_tokens(exe, slot, previous=None, expected_email=None):
     # Only the file-backed native auth manager ever handles token rotation. The
     # shared server receives a short-lived access token over its private pipe.
     path = slot / "auth.json"
@@ -84,7 +85,8 @@ def login_tokens(exe, slot, previous=None):
         try:
             tokens = json.loads(path.read_bytes())["tokens"]
             identity = claims(tokens["id_token"])
-            if identity["email"].casefold() != account.binding(slot).casefold():
+            expected = expected_email if expected_email is not None else account.binding(slot)
+            if identity["email"].casefold() != expected.casefold():
                 raise ValueError()
             scope = identity.get("https://api.openai.com/auth", {})
             workspace = tokens.get("account_id") or scope["chatgpt_account_id"]
@@ -108,10 +110,13 @@ def forward(line):
     sys.stdout.buffer.flush()
 
 
-def serve(exe, args, shared, slot):
+def serve(exe, args, shared, slot, *, token_source=None, verify_email=None, track_identity=None):
+    def get_tokens(previous=None):
+        return token_source(previous) if token_source is not None else login_tokens(exe, slot, previous)
+
     if slot is not None:
         args = [*args, "-c", 'cli_auth_credentials_store="ephemeral"']
-    with server(exe, args, shared) as proc:
+    with server(exe, args, shared) as proc, (track_identity(proc.pid) if track_identity else nullcontext()) as tracker:
         # Complete login before releasing initialize, so the extension's first
         # account/read and thread/list already see the selected identity.
         first = sys.stdin.buffer.readline()
@@ -128,12 +133,21 @@ def serve(exe, args, shared, slot):
             forward(encode(initialized))
             return 1
         if slot is not None:
-            tokens = login_tokens(exe, slot)
+            tokens = get_tokens()
             login = {"id": str(uuid.uuid4()), "method": "account/login/start",
                      "params": dict(type="chatgptAuthTokens", **tokens)}
             result = response(proc, login, forward)
             if "error" in result:
                 raise ValueError("The bundled Codex app-server rejected the selected account login.")
+        if verify_email is not None or tracker is not None:
+            check = response(proc, {"id": str(uuid.uuid4()), "method": "account/read",
+                                    "params": {"refreshToken": False}}, forward)
+            identity = (check.get("result") or {}).get("account") or {}
+            email = identity.get("email") if identity.get("type") == "chatgpt" else None
+            if verify_email is not None and (email or "").casefold() != verify_email.casefold():
+                raise ValueError("The running app-server did not confirm the selected ChatGPT login.")
+            if tracker is not None:
+                tracker.record(email)
         forward(encode(initialized))
 
         control = ThreadControl(proc.stdin)
@@ -141,7 +155,9 @@ def serve(exe, args, shared, slot):
         def client_input():
             try:
                 for line in sys.stdin.buffer:
-                    if slot is not None and b'"account/logout"' in line:
+                    if tracker is not None:
+                        tracker.from_editor(line)
+                    if slot is not None and slot != shared and b'"account/logout"' in line:
                         request = json.loads(line)
                         if request.get("method") == "account/logout":
                             try:
@@ -160,16 +176,19 @@ def serve(exe, args, shared, slot):
             finally:
                 control.close_input()
 
-        with serve_releases(account.ROOT, proc.pid, control.release):
+        releases = serve_releases(account.ROOT, proc.pid, control.release) if os.name == "nt" else nullcontext()
+        with releases:
             threading.Thread(target=client_input, daemon=True).start()
             for line in proc.stdout:
+                if tracker is not None:
+                    tracker.from_native(line)
                 if control.from_native(line):
                     continue
                 if slot is not None and b'"account/chatgptAuthTokens/refresh"' in line:
                     message = json.loads(line)
                     if message.get("method") == "account/chatgptAuthTokens/refresh" and "id" in message:
                         try:
-                            fresh = login_tokens(exe, slot, tokens["accessToken"])
+                            fresh = get_tokens(tokens["accessToken"])
                             workspace = message.get("params", {}).get("previousAccountId")
                             if workspace and fresh["chatgptAccountId"] != workspace:
                                 raise ValueError("Selected workspace changed. Reload the window.")

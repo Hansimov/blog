@@ -73,7 +73,7 @@ vscodex status
 vscodex use team.alpha@example.com
 ```
 
-`status` 顶部显示下次重载时选用的账号。账号列表中，蓝色表示邮箱，天蓝色 `[cached]` 表示已有登录凭证，红色提示待授权或凭证异常。绿色 `[in use]` 表示当前至少有一个 VS Code 窗口的 Codex 后端正在使用该账号。升级前已打开的窗口重载一次即可显示此标记。
+`status` 顶部显示下次重载时选用的账号。账号列表中，蓝色表示邮箱，天蓝色 `[cached]` 表示已有登录凭证，红色提示待授权或凭证异常。绿色 `[in use]` 表示当前有窗口在用这个账号。账号下面会列出窗口编号、工作区以及后端所在位置，例如 `#2  app  [Windows]` 或 `#3  app  [SSH: devbox]`。同一台 Windows 上的不同窗口可以同时使用不同账号。较老的远程后端缺少账号记录时，窗口会列在 `Window account unconfirmed`；在任务结束后重载该窗口即可验证身份。
 
 `login` 和 `use` 用绿色提示成功、红色提示失败。`use` 还会用蓝色显示目标账号，用天蓝色突出窗口重载命令。首次授权成功后，扩展可直接刷新该账号的令牌。如果服务端撤销了授权，可运行 `vscodex login beta --again`。设备码登录如被禁用，请在 ChatGPT 的安全设置中启用，或联系工作区管理员。[设备码授权说明](https://developers.openai.com/codex/auth)
 
@@ -125,6 +125,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\docs\notes\scripts\vsc
 ```
 
 在目标 SSH 窗口按 `Ctrl+Shift+P`，执行 **Developer: Reload Window**，打开 Codex 查看账号菜单。Windows 本机窗口继续使用 `vscodex use` 选定的账号。SSH 窗口运行远端扩展自带的 Linux 后端，使用远端的 `CODEX_HOME` 和已有凭证。SSH 窗口若使用回环代理，`127.0.0.1` 指的是远端主机，要确认该主机的相应端口有代理服务。
+
+#### 让 Remote-SSH 窗口跟随 Windows 切换账号
+
+先按上一节在两端安装工具。在 Windows 上明确绑定一个已经能用 OpenSSH 密钥登录的主机别名。主机密钥需要已在本机验证。以下命令把当前选择同步到 `devbox`，并为缺少远端登录的账号启动一次设备授权。
+
+```powershell
+vscodex remote add devbox
+vscodex remote login devbox team.beta@example.com
+vscodex use beta
+vscodex status
+```
+
+设备授权完成后，Linux 将该账号的凭证保存在当前用户的专用目录。远端原始登录已与目标邮箱匹配时，也可以复用该身份。后续 `use` 只通过 SSH 同步所选邮箱；本机和远端各自刷新凭证。远端离线时，命令会报告哪些主机尚未确认，恢复连接后重复同一个 `use` 即可。只需在要切换的窗口执行 **Developer: Reload Window**。`vscodex remote status devbox` 可核对该主机的下次选择和运行中的后端；`vscodex remote remove devbox` 可解除跟随。
+
+也可以直接在远端 Linux 终端运行 `vscodex login team.beta@example.com`、`vscodex use beta` 和 `vscodex status`。Linux 命令和 Windows 通过 SSH 调用的管理器共用同一份远端选择，下次从已绑定的 Windows 主机执行 `use` 时会再次同步。`vscodex use original` 选择远端原始登录。已打开的窗口在下次重载前继续使用启动时的身份，原有项目历史与配置保存在原来的 Codex 目录中。
+
+若以前用 shell 别名把某份 `auth_*.json` 复制为 `~/.codex/auth.json`，可先用 `type 别名` 检查其动作。这类命令会更换整台主机上当前 Linux 用户的默认 Codex 登录。旧备份里的访问令牌过期且刷新失败时，用 `vscodex login` 在远端重新授权；恢复 VS Code 专用登录无需覆盖默认凭证。
 
 #### 会话显示 Ultra，滑块最高却只有 Extra High
 

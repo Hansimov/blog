@@ -9,7 +9,16 @@ if [[ $# -gt 2 || "$directory" != /* || "$(uname -s)" != Linux ]]; then
     exit 2
 fi
 target="$directory/vscodex-app-server"
+store="$HOME/.local/share/vscode-codex-account"
+manager="$store/vscodex-manage"
+cli="$directory/vscodex"
+source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 marker='# Managed by vscode-codex-account (Linux).'
+cli_marker='# Managed by vscode-codex-account (Linux CLI).'
+
+managed_cli() {
+    [[ -f "$cli" && ! -L "$cli" && "$(sed -n '2p' -- "$cli")" == "$cli_marker" ]]
+}
 
 managed() {
     [[ -f "$target" && ! -L "$target" && "$(sed -n '2p' -- "$target")" == "$marker" ]]
@@ -19,6 +28,10 @@ case "$action" in
     uninstall)
         if [[ ! -e "$target" && ! -L "$target" ]]; then exit 0; fi
         managed || { echo 'Refusing to remove an unmanaged command.' >&2; exit 1; }
+        if [[ -L "$manager" && "$(readlink -- "$manager")" == "$target" ]]; then
+            rm -- "$manager"
+        fi
+        if managed_cli; then rm -- "$cli"; fi
         rm -- "$target"
         exit 0
         ;;
@@ -36,11 +49,34 @@ case "$action" in
 esac
 
 mkdir -p -- "$directory"
+if [[ ( -e "$cli" || -L "$cli" ) ]] && ! managed_cli; then
+    echo 'Refusing to replace an unmanaged vscodex command.' >&2
+    exit 1
+fi
 exists=false
 if [[ -e "$target" || -L "$target" ]]; then
     managed || { echo 'Refusing to replace an unmanaged command.' >&2; exit 1; }
     exists=true
 fi
+if [[ -L "$store" || ( -e "$store" && ! -O "$store" ) ]]; then
+    echo 'Expected a private Linux account manager directory.' >&2
+    exit 1
+fi
+mkdir -p -m 700 -- "$store"
+chmod 700 "$store"
+if [[ ( -e "$manager" || -L "$manager" ) && ! ( -L "$manager" && "$(readlink -- "$manager")" == "$target" ) ]]; then
+    echo 'Refusing to replace an unrelated management entry point.' >&2
+    exit 1
+fi
+modules=(backend.py thread_control.py linux_accounts.py linux_windows.py linux_cli.py)
+for module in "${modules[@]}"; do
+    [[ -f "$source_dir/$module" ]] || { echo "Keep $module next to install-linux.sh." >&2; exit 1; }
+done
+for module in "${modules[@]}"; do
+    temp_module=$(mktemp -- "$store/.module.XXXXXXXX")
+    install -m 600 -- "$source_dir/$module" "$temp_module"
+    mv -fT -- "$temp_module" "$store/$module"
+done
 draft=$(mktemp -- "$directory/.vscodex-install.XXXXXXXX")
 trap 'rm -f -- "$draft"' EXIT
 cat > "$draft" <<'PYTHON'
@@ -54,9 +90,10 @@ import re
 import sys
 
 
-def bundled_binary():
+def bundled_binary(last=None):
     # The Codex extension appends its own platform bin directory for each spawn.
-    last = os.environ.get("PATH", "").rstrip(":").split(":")[-1]
+    if last is None:
+        last = os.environ.get("PATH", "").rstrip(":").split(":")[-1]
     directory = Path(last)
     arch = {"x86_64": ("x64", "linux-x86_64"), "aarch64": ("arm64", "linux-aarch64")}.get(platform.machine())
     extension = directory.parent.parent
@@ -76,7 +113,14 @@ def bundled_binary():
 
 
 def launch(extra_bypass):
-    binary = bundled_binary()
+    sys.path.insert(0, str(Path.home() / ".local/share/vscode-codex-account"))
+    import linux_accounts
+    manager = Path(sys.argv[0]).name == "vscodex-manage" or sys.argv[1:] == ["--vscodex-manage"]
+    if manager:
+        os.umask(0o077)
+        binary, shared = linux_accounts.management_runtime(bundled_binary)
+    else:
+        binary = bundled_binary()
     # Respect the extension's effective HTTP(S) proxy, including for websocket clients.
     secure = os.getenv("HTTPS_PROXY") or os.getenv("https_proxy")
     plain = os.getenv("HTTP_PROXY") or os.getenv("http_proxy")
@@ -89,7 +133,10 @@ def launch(extra_bypass):
         bypass = ",".join(filter(None, [os.getenv("NO_PROXY"), os.getenv("no_proxy"),
                                         "localhost,127.0.0.1,::1", extra_bypass]))
         os.environ["NO_PROXY"] = os.environ["no_proxy"] = ",".join(dict.fromkeys(bypass.split(",")))
-    os.execv(binary, [binary, *sys.argv[1:]])
+    if manager:
+        print(json.dumps(linux_accounts.manage(binary, shared)), flush=True)
+        return 0
+    return linux_accounts.start(binary, sys.argv[1:])
 
 
 PYTHON
@@ -116,8 +163,8 @@ with draft.open("a", encoding="utf-8") as output:
 PYTHON
 cat >> "$draft" <<'PYTHON'
 try:
-    launch(extra_bypass)
-except (OSError, ValueError, TypeError) as error:
+    sys.exit(launch(extra_bypass))
+except (OSError, ValueError, KeyError, TypeError) as error:
     print("vscodex-app-server:", error, file=sys.stderr)
     sys.exit(1)
 PYTHON
@@ -129,4 +176,14 @@ else
     # Publish only if another command hasn't appeared since the capability check.
     ln -- "$draft" "$target"
 fi
+if [[ ! -L "$manager" ]]; then ln -s -- "$target" "$manager"; fi
+cli_draft=$(mktemp -- "$directory/.vscodex-cli.XXXXXXXX")
+trap 'rm -f -- "$draft" "$cli_draft"' EXIT
+cat > "$cli_draft" <<'SH'
+#!/bin/sh
+# Managed by vscode-codex-account (Linux CLI).
+exec python3 -I "$HOME/.local/share/vscode-codex-account/linux_cli.py" "$@"
+SH
+chmod 700 "$cli_draft"
+if managed_cli; then mv -fT -- "$cli_draft" "$cli"; else ln -- "$cli_draft" "$cli"; fi
 echo 'Installed vscodex-app-server. Use check from the target host PATH to verify.'

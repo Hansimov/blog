@@ -343,6 +343,9 @@ def select(selector, paint):
         atomic_write(SELECTED, home.name.encode("ascii"))
         label = email
     print(paint("Selected for next window load:", GREEN), paint(label, BLUE))
+    if (ROOT / "remote-hosts.json").is_file():
+        import remote_hosts
+        remote_hosts.sync_selected(paint)
     print("In each VS Code window to switch, run " + paint("Developer: Reload Window", SKY_BLUE) + ".")
 
 
@@ -359,14 +362,62 @@ def in_use(slot):
     return True
 
 
+def group_windows(windows, slots, remote_status):
+    """Attribute a live window only to its running backend, never the selected login."""
+    groups = {}
+    for row in windows:
+        kind, host = row["kind"], row.get("host")
+        slot = row.get("slot")
+        email = ("original" if slot == "original" else slots.get(slot)) if kind == "local" else None
+        if kind == "ssh" and host and row.get("workspaceStorageId"):
+            workers = remote_status.get(host.lower(), {}).get("running", [])
+            matches = [w for w in workers if isinstance(w, dict)
+                       and w.get("workspaceStorageId") == row["workspaceStorageId"]]
+            # Two clients can open the same remote folder. Never guess between different identities.
+            identities = {w.get("email") for w in matches if isinstance(w.get("email"), str)
+                          and w["email"].isprintable() and "@" in w["email"]}
+            if len(identities) == 1 and all(w.get("email") in identities for w in matches):
+                email = identities.pop().casefold()
+        label = "".join(c for c in row["label"] if c.isprintable()) or "Untitled"
+        location = {"local": "Windows", "ssh": "SSH", "wsl": "WSL"}.get(kind, "Remote")
+        if host and host.isprintable() and kind != "local":
+            location += ": " + host
+        groups.setdefault(email, []).append(f"#{row['windowId']}  {label}  [{location}]")
+    return groups
+
+
 def status(paint):
+    import remote_hosts
+    from window_inventory import open_windows
+
     accounts = accounts_by_email()
     current = selected_slot()
     emails_by_slot = {home.name: email for email, homes in accounts.items() for home in homes}
     selected = emails_by_slot.get(current, "unavailable") if current else "original"
     print("Selected for next window load:", paint(selected, RED if selected == "unavailable" else BLUE))
-    if in_use("original") or in_use("shared.original"):
+    try:
+        windows = open_windows()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(paint(f"Window inventory unavailable ({type(error).__name__}).", RED))
+        windows = []
+    bound = remote_hosts.hosts()
+    remote_status = {}
+    visible_hosts = {w["host"].lower() for w in windows if w["kind"] == "ssh" and w.get("host")}
+    for host in bound:
+        if host in visible_hosts:
+            try:
+                remote_status[host] = remote_hosts.rpc(host, {"op": "status"})
+            except ValueError as exc:
+                print(paint(str(exc), RED))
+    groups = group_windows(windows, emails_by_slot, remote_status)
+
+    def print_windows(email):
+        for window in groups.pop(email, []):
+            print("      " + window)
+
+    if "original" in groups or in_use("original") or in_use("shared.original"):
         print(f"  {paint('original', BLUE)}  {paint('[in use]', GREEN)}")
+        print_windows("original")
     for email, homes in sorted(accounts.items()):
         home = preferred_home(homes)
         try:
@@ -374,9 +425,18 @@ def status(paint):
             state = paint("[cached]", SKY_BLUE)
         except ValueError as exc:
             state = paint(f"[{exc}]", RED)
-        if any(in_use(slot.name) or in_use("shared." + slot.name) for slot in homes):
+        if email in groups or any(in_use(slot.name) or in_use("shared." + slot.name) for slot in homes):
             state += "  " + paint("[in use]", GREEN)
         print(f"  {paint(email, BLUE)}  {state}")
+        print_windows(email)
+    for email in sorted(key for key in groups if key is not None):
+        print(f"  {paint(email, BLUE)}  {paint('[in use]', GREEN)}")
+        print_windows(email)
+    if None in groups:
+        print("  " + paint("Window account unconfirmed", RED))
+        print_windows(None)
+    if bound:
+        print("Bound Remote-SSH hosts:", ", ".join(bound), "(next selection: vscodex remote status)")
 
 
 def release_thread(selector, paint):
@@ -435,6 +495,8 @@ def main(paint):
     release = commands.add_parser("release", help="release one idle thread for use in another window")
     release.add_argument("thread", help="exact thread title or full thread UUID")
     commands.add_parser("status", help="show selection and locally cached identities")
+    import remote_hosts
+    remote_hosts.add_parser(commands)
     setup = commands.add_parser("configure", help="configure the installed extension launcher")
     setup.add_argument("launcher")
     setup.add_argument("--remote-ssh", action="store_true")
@@ -449,11 +511,15 @@ def main(paint):
         release_thread(args.thread, paint)
     elif args.action == "configure":
         configure(args.launcher, args.remote_ssh)
+    elif args.action == "remote":
+        remote_hosts.manage(args, paint)
     else:
         status(paint)
 
 
 if __name__ == "__main__":
+    # run.ps1 uses isolated Python. Resolve sibling modules from our installation.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     with console_colors() as color:
         try:
             main(color)
