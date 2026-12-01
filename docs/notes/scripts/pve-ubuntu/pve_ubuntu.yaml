@@ -48,6 +48,9 @@ vm:
   vga: none
   ostype: l26
   agent: true
+  # Intentionally opt-in: enable only after storage/GPU startup is validated.
+  # startup order alone does not enable onboot. Existing VMs are skipped by
+  # create_vm; update their onboot explicitly, never via overwrite_existing.
   start_on_boot: false
   overwrite_existing: false
 

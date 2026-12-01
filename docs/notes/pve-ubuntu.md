@@ -690,6 +690,34 @@ Extremely slow VM startup when IOMMU/Passthrough is enabled
 
 ## 五b、智能启动脚本
 
+### 宿主机恢复后 VM 仍离线：检查自动启动开关
+
+`startup: order=10` 只定义顺序，不等于启用自动启动。只有 `onboot: 1` 或另外部署的启动服务
+才会让 VM 随宿主机恢复；参见 [Proxmox VM 配置说明](https://pve.proxmox.com/pve-docs/qm.conf.5.html)。
+
+```sh
+qm status VMID
+qm config VMID --current 1
+journalctl -b -u pve-guests --no-pager
+
+# 先核实存储、内存、PCI 直通与 GPU 隔离，再恢复预期运行的 VM
+qm start VMID
+
+# 确认启动正常，并明确希望它随宿主机启动后，再持久化
+qm set VMID --onboot 1
+```
+
+2026-12 排查中，bj123 未启用该开关；恢复并启用后，随后一次意外的宿主机重启实际验证了自动启动。
+不要为了验证开关主动重启生产宿主机，也不要批量启用测试 VM 或历史停用 VM。
+对于依赖 `start_vm101.sh` 做 GPU 隔离、存储检查的 VM，应明确选择受控启动入口，避免原生 onboot 和自定义服务并发启动。
+
+安装模板的 `vm.start_on_boot` 默认仍为 `false`，以免未验证的直通配置随重启自动运行。
+验收完成后需要明确选择；已存在的 VM 会被 `create_vm` 阶段跳过，仅修改 YAML 再运行安装器**不会**更新已有 VM 的 onboot。
+不要为应用这个开关设置 `overwrite_existing=true`，该选项涉及销毁并重建 VM。
+
+宿主机本身不可访问时，先按 [宿主机／VM／网络分层排障](./tailscale.md#离线不一定是-tailscale-故障)检查，
+不要把 IPMI 在线误认为 Linux 在线，或把重复 IPv4 地址误判成 Tailscale 故障。
+
 ### 计算卡统一使用 `rombar=0`
 
 `qm_gpus.sh` 对所有选中的 GPU 强制生成一个显式的 `rombar=0`，而不是按型号或固定

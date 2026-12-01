@@ -1,8 +1,128 @@
 # 使用 Tailscale 组网
 
-遇到高延迟或网站加载缓慢，先看下文的
+遇到节点离线，先看下文的[离线不一定是 Tailscale 故障](#离线不一定是-tailscale-故障)。
+节点已在线但延迟高或网站加载缓慢，再看
 [旧 IPv6 前缀残留导致中继回退](#旧-ipv6-前缀残留导致中继回退)，
 不要先重启整张网卡、关闭防火墙或盲目调大 TCP 缓冲区。
+
+## 离线不一定是 Tailscale 故障
+
+### 按宿主机、VM、网络三层排查
+
+同一机房的宿主机和 VM 同时离线时，先经仍可达的节点或独立带外通道检查：
+
+| 层次 | 证据 | 不能据此推断 |
+| --- | --- | --- |
+| 供电／宿主机 | uptime、boot ID、上一次 journal、BMC 电源事件、连续 POST 码 | IPMI 能 ping 通不代表 Linux 已经启动 |
+| VM | `qm status VMID`、当前配置、`pve-guests` 日志、guest agent | Tailscale 显示离线不代表虚拟网卡故障 |
+| 网络／Tailscale | ARP 地址归属、系统 DNS、节点状态、实际直连路径 | 同一交换机不代表没有地址冲突，也不保证各节点出网正常 |
+
+在私有终端检查，原始输出不要直接提交到公开仓库：
+
+```sh
+uptime
+cat /proc/sys/kernel/random/boot_id
+journalctl --list-boots --no-pager
+journalctl -b -1 -n 80 --no-pager
+qm status VMID
+qm config VMID --current 1
+journalctl -b -u pve-guests --no-pager
+tailscale status
+tailscale dns status
+```
+
+应读取**当前配置**，不要把 `/etc/pve/qemu-server/VMID.conf` 中历史快照段的 `hostpci` 当作当前直通配置。
+boot ID 改变才是新的系统启动证据；仅 `tailscaled` 的 PID 改变不能证明宿主机重启。
+日志突然结束且没有正常关机流程，说明需要调查异常复位／掉电，但单凭缺少日志不能确定是 UPS、PDU、
+电源、内存、内核崩溃还是 watchdog。WAN 地址变化也不能单独证明机房断电。
+
+### 2026-12：分开的问题，不用一个解释覆盖全部现象
+
+本次排查中，qve 可访问而其 VM bj123 停止；启动 VM 后，Tailscale 从短暂 DERP 中继收敛为直连。
+qve 还存在独立的 DNS 问题：Tailscale 接管了解析，但系统 DNS 备份为空、tailnet 没有配置全局上游，
+普通域名查询返回 SERVFAIL。补充有效的物理网络 DNS 基线并恢复 MagicDNS 后，告警消失。
+
+排查期间又观察到 qve 的 boot ID 改变，上一次日志突然结束。先前设置的 VM 自启动和 DNS 基线在这次
+意外重启后仍然生效；这是真实的恢复验证，但不表示异常重启的根因已经修好。
+
+pve 的带外 POST 码一度持续为 B2，随后发生变化并恢复到操作系统。B2 对应 Legacy Option ROM Initialization，
+参见 [Supermicro 的 POST B2 说明](https://www.supermicro.com/en/support/faqs/faq.php?faq=30932)。
+POST 码需结合时间和控制台判断，不能据此认定某一张 GPU 损坏，也不能把旧的 DIMM 告警当作本次故障。
+VM 的 `rombar=0` 不会关闭宿主机 BIOS 的 Option ROM 初始化，见
+[计算卡 ROM BAR 策略](./pve-ubuntu.md#计算卡统一使用-rombar0)。不要为了网络排障清除 GPU 隔离记录。
+
+进一步通过 ARP 发现 pve 的静态管理地址同时被另一台设备声明：连续五次查询均收到两个不同 MAC 的回复。
+该冲突会影响管理与出网；故障时经 qve 和 pve 的 IPv6 链路本地地址建立了独立 SSH 通道，
+沿用已知主机密钥验证身份，避免向占用旧 IPv4 的其他设备发送登录凭据。
+
+经授权后迁移管理地址：先探测新地址、确认不是 Corosync 集群地址、备份配置并设置独立的五分钟回退任务；
+更新接口配置与 `/etc/hosts`，只调整所选网桥的 IPv4 地址和路由，不执行网桥 down/up。
+添加新地址再删除同网段主地址时，需要处理 Linux 的 `promote_secondaries` 行为，否则新地址也可能被连带删除。
+迁移完成后通过新地址重新 SSH、核对配置和网关连通性，才取消回退。
+迁移后的新地址曾通过独立验证，但后续机房节点再次共同失联；不能把地址迁移宣称为所有断连问题都已解决。
+
+用户随后报告同房间的其他联网设备也离线。这扩大了故障范围，应优先核对公共供电、接入设备和上游网络，
+但不能仅凭云端离线就认定已经断电。现场未登录路由器／交换机后台，也未修改其 DHCP 或下发重启；
+对路由器做过的是 DNS 查询和 UPnP 设备说明读取。恢复 VM 运行可能改变服务器功耗，仍需结合 UPS／PDU
+与设备日志排除供电负载因素，不能据此宣称后续异常与所有恢复操作无关。
+最后一次失联后，VM 启动结果、路由器凭据及 DHCP 保留均未完成验证；本节记录的是阶段性结果。
+
+### 从根本上避免静态地址与 DHCP 冲突
+
+1. 在路由器核对**实际** DHCP 地址池，而不是猜测某个尾号一定在池外。
+2. 给宿主机、VM、BMC、交换机登记稳定的 MAC／管理地址映射；静态地址需排除在动态池外，
+   或使用路由器支持的保留机制。不同路由器的保留是否允许池外地址，以其界面／文档为准。
+3. 修改地址池或保留项并不一定撤销已经生效的旧租约。保留租约证据，针对冲突客户端安排续租，
+   不要清空所有租约、ARP 表或随意重启路由器。
+4. 检查是否有第二个 DHCP 服务器。服务器上的静态配置、ARP 防护和 Tailscale 都不能阻止错误的 DHCP 分配。
+5. 验证配置保存、服务器重启后的地址和实际 ARP 归属。没有路由器权限或尚未完成保留时，明确标记未完成。
+
+真实 IP、MAC、设备凭据和租约表只放在私有配置中。公开文档使用占位符，不发布后台地址、Cookie、认证令牌或抓包。
+
+只读检查脚本：[lan_address_audit.py](./scripts/pve-vm/lan_address_audit.py)：
+
+```sh
+sudo install -m 755 lan_address_audit.py /usr/local/sbin/lan-address-audit
+
+# 检查该接口自己的 IPv4 地址；接口名按实际环境选择
+sudo lan-address-audit --interface vmbr0
+
+# 从同网段另一节点核对一个目标地址，最多发送五次 ARP 探测
+sudo lan-address-audit --interface vmbr0 --target TARGET_LAN_IP --count 5
+```
+
+脚本不读取密码，不修改地址、路由、邻居表、防火墙或服务；输出只有地址标签和声明者数量，没有真实 IP／MAC。
+退出码 `0` 表示本次未观察到冲突，`1` 表示观察到冲突声明，`2` 表示无法检查。
+自身地址收到其他 MAC 的声明会告警；检查其他地址时，至少两个不同声明者才告警。
+代理 ARP 等特殊拓扑需要人工解释，检查无回复不代表永久空闲，也不等于 DHCP 保留成功。
+
+可选的定时检查模板仅告警，不自动换 IP 或重启服务：
+
+```sh
+sudo install -m 644 lan-address-audit@.service lan-address-audit@.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lan-address-audit@vmbr0.timer
+journalctl -u lan-address-audit@vmbr0.service --no-pager
+```
+
+### Tailscale DNS 没有上游时
+
+`100.100.100.100` 是设备本地的 Tailscale DNS 服务，不是外网 DNS 服务器。
+如果它返回 SERVFAIL，而同机直接查询已验证的物理网络 DNS 成功，应检查系统 DNS 基线和 tailnet 上游，
+不能把故障都归为 UDP 打洞失败。参见
+[Tailscale 的 resolv.conf 说明](https://tailscale.com/docs/reference/faq/dns-resolv-conf)
+和 [Linux DNS 集成](https://tailscale.com/docs/reference/linux-dns)。
+
+本次 qve 没有运行 NetworkManager／systemd-resolved，`/etc/resolv.conf` 是由 Tailscale 直接管理的普通文件，
+`/etc/resolv.pre-tailscale-backup.conf` 为空。仅在这种已确认的模式下，操作流程为：
+
+1. 备份两个文件及原来的 `accept-dns` 状态到权限受限的目录；先验证候选 DNS 能回答查询。
+2. 预先安排独立的限时回退，再用 `tailscale set --accept-dns=false` 暂时交还 DNS 配置。
+3. 在系统 DNS 文件中写入经过验证的上游，再执行 `tailscale set --accept-dns=true` 恢复 MagicDNS。
+4. 验证普通域名、tailnet 名称和 Tailscale 健康状态；确认保存的系统 DNS 基线非空后取消回退。
+
+不要直接编辑正在被 Tailscale 管理的 `resolv.conf` 后就宣布持久修复；也不要覆盖 NetworkManager／resolved
+管理的符号链接。本次未重启网桥、宿主机或 `tailscaled`，未关闭防火墙、未删除 Tailscale 身份。
 
 ## 注册账号
 

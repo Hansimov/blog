@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic read-only duplicate IPv4 address audit for %I
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+Persistent=false
+Unit=lan-address-audit@%i.service
+
+[Install]
+WantedBy=timers.target
