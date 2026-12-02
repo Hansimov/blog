@@ -164,7 +164,8 @@ $lockPath = Join-Path $store 'install.lock'
 $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
 try {
     $launcher = Get-Launcher $compiler
-    foreach ($scriptName in 'release_channel.py', 'thread_control.py', 'thread_lookup.py', 'backend.py', 'history.py', 'remote_hosts.py', 'window_inventory.py', 'account.py') {
+    foreach ($scriptName in 'release_channel.py', 'thread_control.py', 'thread_lookup.py', 'backend.py', 'history.py', 'remote_hosts.py', 'window_inventory.py', 'account.py',
+                            'quota_client.py', 'quota_turn.py', 'watch_weekly_quota.py', 'start-weekly-quota-watch.ps1') {
         Write-InstalledFile (Join-Path $store $scriptName) ([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $scriptName)))
     }
     Write-InstalledFile (Join-Path $store 'python-path') ($utf8.GetBytes($python))

@@ -83,6 +83,36 @@ vscodex use team.alpha@example.com
 
 如果同一条会话在两个目录中已有不同内容，窗口使用共享目录中的版本，旧版本保留在原账号目录，其余会话继续导入。如果曾在某个账号目录单独调整过 `config.toml`，可从保留的副本中挑选需要的设置合入共享配置。
 
+#### 周额度恢复满额后，用各账号发送一条消息
+
+先用 `vscodex login` 在 Windows 上授权要监测的账号。随后从本仓库根目录启动脚本，将下例中的邮箱换成自己的账号，将 `reset-YYYY-MM-DD` 换成本次重置的事件名。
+
+```powershell
+python docs/notes/scripts/vscode-codex-account/watch_weekly_quota.py --event reset-YYYY-MM-DD --account team.alpha@example.com --account team.beta@example.com
+```
+
+脚本默认每 120 秒分别查询两个账号的主 Codex 周额度。服务端七日窗口的 `usedPercent` 为 `0` 时，表示读数为剩余 100%。哪个账号先达到触发条件，就用哪个账号发送一条短消息。两个账号各有进度，已确认发送成功的账号会跳过后续发送。
+
+在另一个终端查看进度，或在中断后用原启动命令和同一事件名继续。
+
+```powershell
+python docs/notes/scripts/vscode-codex-account/watch_weekly_quota.py --event reset-YYYY-MM-DD --status
+```
+
+需要关闭终端后继续轮询时，先运行上文的 `install.ps1` 更新本机工具，再在 PowerShell 中启动计划任务。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command {
+    & "$env:LOCALAPPDATA\vscode-codex-account\start-weekly-quota-watch.ps1" -Event reset-YYYY-MM-DD -Account 'team.alpha@example.com','team.beta@example.com'
+}
+```
+
+任务以当前用户的普通权限运行。启动时立即检查，之后每两分钟检查一次；电脑唤醒或该用户重新登录后可以继续。计划任务的命令行只保存事件名，账号列表在首次运行时写入本机私有状态。所有账号完成，或存在需要人工确认的发送结果时，任务会自动注销；仍可用 `--status` 查看记录。
+
+本次运行的私有状态保存在 `%LOCALAPPDATA%\vscode-codex-account\quota-watch\<event>\state.json`。核对每个账号的消息成功时间以及发送前后七日窗口的 `resetsAt`。同一账号的其他 Work 或 Codex 窗口也可能先发送请求。若请求发出后连接中断，服务端可能已经计入该条消息；发送结果未知时脚本会保留现场，避免自动重发。只为下一次独立重置使用新的事件名。
+
+全局重置公告给出预计时间，具体到账账号、覆盖额度和下次刷新时间以服务端为准。OpenAI 对付费即时重置明确说明，重置后的首个 Work 或 Codex 请求会开启新的七日周期。监测全局重置时，可将消息时间与之后读到的 `resetsAt` 对照；仅凭一次满额读数无法确定触发重置的原因。[Codex 重置说明](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex) · [七日周期的官方说明](https://help.openai.com/en/articles/20001507-paid-weekly-work-and-codex-rate-limit-resets)
+
 #### 在另一个窗口继续同一条会话
 
 若新窗口提示 **This is open in another app**，可以让持锁窗口单独释放这条会话。等目标会话的当前回合结束后，在任意终端运行以下命令，把示例标题替换成侧栏中显示的完整名称。

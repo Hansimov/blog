@@ -30,10 +30,10 @@ def send(stream, message):
 
 
 @contextmanager
-def server(exe, args, home):
+def server(exe, args, home, *, env=None, cwd=None, stderr=None):
     # Read large history replies in larger chunks. Individual RPC writes still flush immediately.
-    proc = subprocess.Popen([exe, *args], env=dict(os.environ, CODEX_HOME=str(home)),
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=64 * 1024)
+    proc = subprocess.Popen([exe, *args], env=dict(os.environ if env is None else env, CODEX_HOME=str(home)),
+                            cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=64 * 1024)
     try:
         yield proc
     finally:
@@ -55,8 +55,8 @@ def response(proc, request, forward=None):
     raise ValueError("Codex exited during " + request["method"])
 
 
-def local_request(exe, home, method, params, timeout=None):
-    with server(exe, ["-c", 'cli_auth_credentials_store="file"', "app-server"], home) as proc:
+def local_request(exe, home, method, params, timeout=None, *, env=None, stderr=None):
+    with server(exe, ["-c", 'cli_auth_credentials_store="file"', "app-server"], home, env=env, stderr=stderr) as proc:
         timer = threading.Timer(timeout, proc.kill) if timeout is not None else None
         if timer:
             timer.start()
@@ -77,7 +77,7 @@ def claims(jwt):
     return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
 
 
-def login_tokens(exe, slot, previous=None, expected_email=None):
+def login_tokens(exe, slot, previous=None, expected_email=None, *, renew=None):
     # Only the file-backed native auth manager ever handles token rotation. The
     # shared server receives a short-lived access token over its private pipe.
     path = slot / "auth.json"
@@ -98,7 +98,8 @@ def login_tokens(exe, slot, previous=None, expected_email=None):
 
     tokens, expires = read()
     if expires <= time.time() + 30 or previous == tokens["accessToken"]:
-        local_request(exe, slot, "getAuthStatus", {"includeToken": False, "refreshToken": True})
+        request = renew or local_request
+        request(exe, slot, "getAuthStatus", {"includeToken": False, "refreshToken": True})
         tokens, expires = read()
         if expires <= time.time() or previous == tokens["accessToken"]:
             raise ValueError("Codex could not renew this login. Run vscodex login with --again.")
