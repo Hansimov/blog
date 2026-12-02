@@ -30,10 +30,11 @@ def send(stream, message):
 
 
 @contextmanager
-def server(exe, args, home, *, env=None, cwd=None, stderr=None):
+def server(exe, args, home, *, env=None, cwd=None, stderr=None, creationflags=0):
     # Read large history replies in larger chunks. Individual RPC writes still flush immediately.
     proc = subprocess.Popen([exe, *args], env=dict(os.environ if env is None else env, CODEX_HOME=str(home)),
-                            cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, bufsize=64 * 1024)
+                            cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                            bufsize=64 * 1024, creationflags=creationflags)
     try:
         yield proc
     finally:
@@ -55,8 +56,9 @@ def response(proc, request, forward=None):
     raise ValueError("Codex exited during " + request["method"])
 
 
-def local_request(exe, home, method, params, timeout=None, *, env=None, stderr=None):
-    with server(exe, ["-c", 'cli_auth_credentials_store="file"', "app-server"], home, env=env, stderr=stderr) as proc:
+def local_request(exe, home, method, params, timeout=None, *, env=None, stderr=None, creationflags=0):
+    with server(exe, ["-c", 'cli_auth_credentials_store="file"', "app-server"], home,
+                env=env, stderr=stderr, creationflags=creationflags) as proc:
         timer = threading.Timer(timeout, proc.kill) if timeout is not None else None
         if timer:
             timer.start()

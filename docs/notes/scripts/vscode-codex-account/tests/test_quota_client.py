@@ -1,15 +1,47 @@
+from contextlib import ExitStack, nullcontext
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from quota_client import Client, verify_identity, weekly_window
+from quota_client import Client, session, verify_identity, weekly_window
 
 
 class QuotaProtocolTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows process creation flags")
+    def test_quota_lookup_server_and_auth_refresh_start_without_console_windows(self):
+        email = "reader@example.org"
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            account = Mock(ROOT=root)
+            account.resolve_account.return_value = (root / "slot", email)
+            account.read_settings.return_value = (None, None, None, {})
+            account.account_lock.return_value = nullcontext()
+            stack.enter_context(patch.dict(sys.modules, account=account))
+            lookup = stack.enter_context(patch("subprocess.check_output", return_value="codex.exe"))
+            start = stack.enter_context(patch("subprocess.Popen"))
+            client = stack.enter_context(patch("quota_client.Client"))
+            tokens = stack.enter_context(patch("backend.login_tokens"))
+            stack.enter_context(patch("backend.response", return_value={"result": {}}))
+
+            with session(email):
+                get_tokens = client.call_args.args[2]
+                get_tokens(None)
+                renew = tokens.call_args.kwargs["renew"]
+                renew("codex.exe", root / "slot", "getAuthStatus", {})
+
+            self.assertEqual(lookup.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(len(start.call_args_list), 2)
+            for child in start.call_args_list:
+                self.assertEqual(child.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+
     def test_uses_ordinary_week_not_short_window_or_other_model(self):
         week = {"windowDurationMins": 10080, "usedPercent": 31, "resetsAt": 12345}
         short = {"windowDurationMins": 300, "usedPercent": 0}

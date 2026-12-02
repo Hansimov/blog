@@ -150,7 +150,7 @@ def session(email):
     settings = account.read_settings()[3]
     launcher = account.installed_launcher(settings)
     exe = subprocess.check_output([str(launcher), "--vscodex-bundled-path"], encoding="utf-8",
-                                  stderr=subprocess.DEVNULL, timeout=10).strip()
+                                  stderr=subprocess.DEVNULL, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW).strip()
     env = os.environ.copy()
     for key in ("CODEX_SQLITE_HOME", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"):
         env.pop(key, None)
@@ -158,7 +158,8 @@ def session(email):
     if isinstance(proxy, str) and proxy.strip():
         env.update(HTTP_PROXY=proxy.strip(), HTTPS_PROXY=proxy.strip(), ALL_PROXY=proxy.strip())
 
-    renew = partial(backend.local_request, env=env, stderr=subprocess.DEVNULL, timeout=25)
+    renew = partial(backend.local_request, env=env, stderr=subprocess.DEVNULL, timeout=25,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
 
     def tokens(previous):
         with account.account_lock(slot):
@@ -171,7 +172,8 @@ def session(email):
         home.mkdir()
         cwd.mkdir()
         with backend.server(exe, ["-c", 'cli_auth_credentials_store="ephemeral"', "app-server"],
-                            home, cwd=cwd, env=env, stderr=subprocess.DEVNULL) as proc:
+                            home, cwd=cwd, env=env, stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW) as proc:
             client = Client(proc, cwd, tokens)
             client.login(email)
             yield client

@@ -22,7 +22,9 @@ from quota_turn import send_once
 PENDING = 10
 REVIEW = 20
 WEEK = 7 * 24 * 60 * 60
-READBACK_SECONDS = 600
+SUBMISSION_TOLERANCE = 5
+RESET_JITTER = 2
+REPEAT_AFTER = 30
 
 
 def stamp():
@@ -119,13 +121,50 @@ def sample(quota):
     return {"at": stamp(), "usedPercent": quota["usedPercent"], "resetsAt": quota["resetsAt"]}
 
 
+def reset_proof(entry, after):
+    """Compare server timestamps. The API does not identify which request opened a window."""
+    end = after["resetsAt"]
+    if end is None:
+        return {"status": "missing-reset"}
+    start = end - WEEK
+    if start > entry["sentAt"] + SUBMISSION_TOLERANCE and start <= entry["completedAt"]:
+        return {"status": "during-turn"}
+    if abs(start - entry["sentAt"]) > SUBMISSION_TOLERANCE:
+        return {"status": "outside-submission"}
+
+    # Each poll opens an independent app-server connection. Keep the earlier
+    # sample across intervening polls until enough wall time has passed.
+    first = entry.get("resetProof", {}).get("firstAfter")
+    if first is None or abs(first["resetsAt"] - end) > RESET_JITTER:
+        first = after
+
+    # A full allowance can already show a provisional next reset. In that case,
+    # compare with the recorded old cycle and describe what was visible before sending.
+    baseline = None
+    for key in ("beforeSend", "lastNonFull", "first"):
+        prior = entry.get(key)
+        if not prior or "resetsAt" not in prior:
+            continue
+        if key != "beforeSend" and prior["usedPercent"] == 0:
+            continue
+        old_end = prior["resetsAt"]
+        if old_end is None:
+            changed = key == "beforeSend"
+        else:
+            changed = min(abs(first["resetsAt"] - old_end), abs(end - old_end)) > RESET_JITTER
+        if changed:
+            baseline = key
+            break
+    if baseline is None:
+        return {"status": "no-cycle-change"}
+
+    status = "confirmed" if after["at"] - first["at"] >= REPEAT_AFTER else "awaiting-repeat"
+    return {"status": status, "baseline": baseline, "firstAfter": first}
+
+
 def has_readback(entry):
-    after = entry.get("afterSend")
-    if after is None:
-        # A long outage must not turn a confirmed send into another model request.
-        return False
-    return (entry.get("resetAligned") is True
-            or after["at"] - entry["completedAt"] >= READBACK_SECONDS)
+    # Older journals set resetAligned after a single approximate comparison.
+    return entry.get("resetProof", {}).get("status") == "confirmed"
 
 
 def result_code(entries):
@@ -143,8 +182,10 @@ def poll(journal, email, open_session=session, submit=send_once):
         with open_session(email) as client:
             if entry["phase"] == "watching":
                 observation = sample(client.weekly())
+                recent = observation if observation["usedPercent"] else entry.get("last")
+                non_full = {"lastNonFull": recent} if recent and recent["usedPercent"] else {}
                 journal.update(email, first=entry.get("first", observation), last=observation,
-                               checks=entry["checks"] + 1, error=None)
+                               checks=entry["checks"] + 1, error=None, **non_full)
                 if observation["usedPercent"] != 0:
                     return
 
@@ -158,7 +199,8 @@ def poll(journal, email, open_session=session, submit=send_once):
                 step = "submit and confirm the first message"
                 confirmed = submit(client, claim, accepted)
                 if confirmed is None:  # The second official reading no longer showed a full allowance.
-                    journal.update(email, last=sample(client.weekly()))
+                    last = sample(client.weekly())
+                    journal.update(email, last=last, **({"lastNonFull": last} if last["usedPercent"] else {}))
                     return
                 if not confirmed.get("replyReceived") or confirmed["turnId"] != journal.read(email).get("turnId"):
                     raise ValueError("Missing matching completion.")
@@ -166,10 +208,11 @@ def poll(journal, email, open_session=session, submit=send_once):
             step = "read reset time after message"
             entry = journal.read(email)
             after = sample(client.weekly())
-            end = after["resetsAt"]
-            # The service returns seconds, and the server may start counting slightly after turn/start.
-            aligned = end is not None and entry["sentAt"] - 300 <= end - WEEK <= entry["completedAt"] + 300
-            journal.update(email, afterSend=after, last=after, resetAligned=aligned, error=None)
+            proof = reset_proof(entry, after)
+            if after["resetsAt"] is not None:
+                proof["inferredStart"] = after["resetsAt"] - WEEK
+                proof["submissionDeltaSeconds"] = proof["inferredStart"] - entry["sentAt"]
+            journal.update(email, afterSend=after, last=after, resetProof=proof, error=None)
     except Exception as exc:
         # Native responses and exception arguments can contain workspace or account data.
         # The persisted phase distinguishes a retryable read from a potentially delivered turn.
@@ -188,9 +231,24 @@ def show(data):
         if "sentAt" in entry:
             print(f"    submitted {local_time(entry['sentAt'])}  "
                   f"reply confirmed {local_time(entry.get('completedAt'))}", flush=True)
-        if "resetAligned" in entry:
-            status = "consistent" if entry["resetAligned"] else "not confirmed by this reading"
-            print(f"    Reset time vs. submission + 7 days: {status}", flush=True)
+        if entry["phase"] == "sent":
+            proof = entry.get("resetProof", {})
+            status = proof.get("status")
+            descriptions = {
+                "missing-reset": "the service has not supplied a reset time",
+                "during-turn": "the inferred start falls later during this turn; exact submission timing is unconfirmed",
+                "outside-submission": "the inferred start differs from submission by more than 5 seconds",
+                "no-cycle-change": "the earlier readings do not establish a change of cycle",
+                "awaiting-repeat": "waiting for a second matching reading",
+                "confirmed": "two stable readings place the start within 5 seconds of submission",
+            }
+            print(f"    Weekly reset: {descriptions.get(status, 'awaiting verification')}", flush=True)
+            if "inferredStart" in proof:
+                print(f"    Inferred start {local_time(proof['inferredStart'])}  difference from submission "
+                      f"{proof['submissionDeltaSeconds']:+d}s", flush=True)
+            if status == "confirmed" and proof["baseline"] != "beforeSend":
+                print("    The next reset was already visible before this message. "
+                      "The earlier non-full reading showed a different cycle.", flush=True)
         if entry.get("error"):
             err = entry["error"]
             print(f"    {local_time(err['at'])}: {err['step']} ({err['type']})", flush=True)
