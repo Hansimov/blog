@@ -498,8 +498,8 @@ qm stop 101 --timeout 60 --overrule-shutdown 1
 | 内存容量 | 22×64GB 明确可见；CPU2 的 MC1/Channel0 两个 DIMM 未注册；D1/D2 为 Unknown | 与用户确认的长期缺失吻合，应按同一通道问题调查，不只是两个独立 DIMM |
 | ECC / 系统错误 | 4 个 EDAC 控制器已注册，当前 CE/UE 为 0，HardwareCorrupted 为 0 | 不证明未识别的通道正常，也不能排除此前错误；观察期仅从当前开机开始 |
 | 电源监控 | 四个内部 PSU 均显示 Presence detected；机箱报告无 Main Power Fault；采样约 506W | 不覆盖未知外接电源，也不能捕捉所有瞬态压降；DCMI 数值不是整套混合供电总功耗 |
-| SEL | 512 条，100% 已满，Overflow=true；已导出 8192 字节原始备份并校验 | 没有新 SEL 事件不等于没有新硬件故障；本轮未清空记录 |
-| 时间基准 | BMC 的 SEL 时间显示比宿主机快约 8 小时 | 先核对时区/NTP/固件表达方式，再做跨日志关联；未直接改钟 |
+| SEL | 初查 512 条、100% 已满、Overflow=true；随后双份归档核验并清空活动区，恢复 0 条 / 10240 字节空闲 | 历史备份保留；没有新 SEL 事件不等于没有新硬件故障，详见下节 |
+| 时间基准 | 初查默认工具显示快约 8 小时；Redfish 核对实际偏差仅约 1–2 秒 | 属于本地墙钟与工具时区解释叠加，不是已经确认的 BMC 时钟漂移；未改钟 |
 | AER | 16 个 GPU/桥节点有统计文件，采样均为 0 且无增量；启动日志同时显示 firmware-first，`_OSC` 未授予 OS AER 控制 | 不能把零计数作为 PCIe 无错的强证据；不能未经验证就强制 `pcie_ports=native` |
 
 Linux 对 AER 的处理取决于固件通过 `_OSC` 授权；固件与 OS 同时处理可能产生不可预测行为。
@@ -559,6 +559,69 @@ Linux 对 AER 的处理取决于固件通过 `_OSC` 授权；固件与 OS 同时
 多轮启动/停止与受控冷启动，并同步记录供电、温度、限频原因、Xid、链路错误及系统内存状态。
 期间若出现新的 Xid、计算错误、链路掉线、告警或异常热点，应停止该测试并保存现场，不能靠反复重启
 把失败次数隐藏掉。未明确授权前，不在生产 VM 烧机、升级固件或调整电气接线。
+
+### SEL 监控恢复与时间解释纠偏
+
+进一步通过 BMC 的带时区 Redfish `DateTime` / `DateTimeLocalOffset` 核对：BMC 使用
+`+08:00`，NTP 已开启；宿主机也已同步 NTP，两者实际相差约 1–2 秒。
+该固件返回的原始 SEL 时钟值包含本地墙钟偏移，而默认 `ipmitool 1.8.19` 又按客户端时区格式化，
+造成额外 8 小时的显示偏移。**没有回拨 BMC 时间，也没有修改其 NTP 或时区配置。**
+
+`ipmitool -Z` 可以关闭客户端本地转换，但其输出中的 `GMT` 标签不自动证明固件原始值是真正 UTC。
+必须先和带时区的 BMC API 及已同步的宿主时钟交叉验证，不能把 Linux 时区直接当作 SEL 编码规则。
+参考 [ipmitool 时间格式化实现](https://github.com/ipmitool/ipmitool/blob/master/lib/ipmi_time.c)。
+历史记录保留原始时间，不批量改写；本次验证的偏移规则也不能无条件外推到历次 BMC 配置变化之前。
+
+活动 SEL 恢复流程已执行：重新导出 512 条原始记录（8192 字节），确认与服务器旧备份及本地
+私有镜像的 SHA-256 完全相同，再执行一次清空。清空后 `Entries=0`、`Percent Used=0%`、
+`Free Space=10240 bytes`、`Overflow=false`；PVE 的 boot ID 和 VM PID 均未变化。
+清空的是 BMC 当前记录区，不是宿主机 journal，也不是归档。历史记录仍可从双份备份读取；
+不将重新注入旧事件当作“回滚”，避免伪造新的硬件事件。
+
+归档进一步解码还发现了此前未展开的热历史：按原始 SEL 墙钟，2026-07-16 有 395 条处理器
+`Throttled` 相关记录和 45 条 DIMM 温度阈值记录，**均包含触发和解除，不等于同样数量的独立故障**。
+例如 P1-DIMMA1/E1 曾记录 85°C 阈值触发，P1-DIMMC1/B2/F1 曾记录 90°C 阈值触发。
+处理器限频不必然等于过热，但这些内存温度记录支持整机热压力曾经存在。它们是历史记录，
+不能据此认定当前仍过热，或直接解释本次 GPU 掉卡；需结合当时布局、阈值和时区变更记录。
+
+新增只读工具 `scripts/pve-vm/ipmi_sel_audit.py`，部署为 `/usr/local/sbin/ipmi-sel-audit`。
+配套 `ipmi-sel-audit.service` / `.timer` 每约 5 分钟检查容量和规范化后的时钟差：
+
+```sh
+# 480 只适用于已验证为本地 UTC+8 编码的这台 BMC；其他主机必须重新校验。
+# 标准 UTC 原始时钟应使用 0，不能凭客户端时区猜测。
+ipmi-sel-audit --sel-local-offset-minutes 480 --warn-percent 80
+systemctl is-enabled ipmi-sel-audit.timer
+systemctl list-timers ipmi-sel-audit.timer
+journalctl -u ipmi-sel-audit.service -n 20 --no-pager
+```
+
+工具仅执行本地 IPMI `Get SEL Info`、`Get SEL Time` 和宿主 NTP 状态查询，不需要网络登录凭据。
+容量达到 80%、溢出、时间偏差超过 30 秒或主机时间不同步会返回非零状态。
+**不会自动清日志、改时间、注入测试事件、复位 BMC 或重启 VM**；在日志缺失或格式异常时也不会误报健康。
+告警目前在本机 systemd/journal 中，尚未接入邮件或手机通知，不能把“有 timer”当成外部告警已送达。
+
+安装时应先审核原始时间基准并备份同名文件，再安装工具和 unit、执行 `systemd-analyze verify`、
+`systemctl daemon-reload`、`systemctl enable --now ipmi-sel-audit.timer`。service 为非驻留 oneshot，
+成功后显示 inactive 正常。停用只需禁用 timer，不改变 SEL、时钟或 GPU 状态。
+
+### 无现场人员时的远程维护边界
+
+普通宿主机重启可以验证持久服务和 VM 恢复，但不能保证外接电源上的 GPU 真正断电。
+没有现场人员时，不进行依赖实物判断的接线变化、CPU 拆装、DIMM 交换、固件刷新或连续强制电源循环。
+对 GPU 新故障先保存现场，不能用多次重启掩盖问题。停机重启需提前确认业务中断、独立跳板和 BMC
+仍可访问，并在 VM 正常停止后执行；超出已授权的恢复动作时停下请求确认。
+
+后续现场记录至少应包含：
+
+| 对象 | 要记录的内容 |
+| --- | --- |
+| 每张 GPU | 当次物理槽位、改装来源、插槽与辅助供电来源、线缆/转接头编号、局部风量 |
+| 每个电源 | 型号/额定输出、交流输入、供电对象、接地及与其他电源同步启停方式 |
+| 外接风扇 | 供电、调速位置、实际转速/风量、覆盖区域、失速如何被发现 |
+| D1/D2 交叉检查 | 原 DIMM 标签、已知正常对照 DIMM、只改变的一个变量、POST/EDAC 识别结果 |
+
+这些现场照片、序列号和接线细节留在私有记录，公开文档只保留脱敏的结论和测试步骤。
 
 ## 在 PVE 中添加 GPU 设备
 

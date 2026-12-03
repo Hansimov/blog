@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically check IPMI SEL capacity without automatic deletion
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Unit=ipmi-sel-audit.service
+
+[Install]
+WantedBy=timers.target

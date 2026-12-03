@@ -1,0 +1,15 @@
+[Unit]
+Description=Read-only IPMI SEL capacity and normalized clock audit
+After=time-sync.target
+
+[Service]
+Type=oneshot
+# This example assumes raw SEL local UTC+8 encoding, verified against Redfish.
+# Do NOT infer this offset from the Linux timezone or copy it to another BMC.
+ExecStart=/usr/local/sbin/ipmi-sel-audit --sel-local-offset-minutes 480 --warn-percent 80
+TimeoutStartSec=45
+TimeoutStopSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
