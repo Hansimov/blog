@@ -283,6 +283,76 @@ sudo systemctl restart gdm3
 
 ## 常见问题2：4090设置风扇速度有效，3080设置无效
 
-GPT5 说有可能是部分显卡有零转速模式（Zero RPM Mode），在低温时风扇会自动停转。
+不能只看 `nvidia-smi` 的百分比判断风扇是否停止。部分风扇有零转速模式；改装后的
+风扇接线、转速反馈或控制通道也可能不对应实际转速。应区分目标值、反馈值和实际风量，
+不能把 `0%` 一律解释为正常零转速，也不能一律解释为风扇损坏。
 
-待解决。
+### 自适应全速策略：隔离单卡不能阻断其他卡
+
+2026-12-03 排查发现，旧 `vgen-gpu-fans.service` 的私有配置仍包含一张已从 VM 隔离的卡。
+旧程序对整组 UUID 预检；任一卡返回 `Not Found`，整组风扇写入就被跳过，且服务每 15 秒
+重启。故障不是“3080 一定不能设置”，而是该次预检失败阻止了所有健康卡应用策略。
+
+现在使用显式授权的 `all-present + fixed_percent=100` 策略：
+
+- 从 VM 当前 `/proc/driver/nvidia/gpus` 枚举 PCI 地址，不保存固定 UUID / GPU 编号清单。
+  拆卡、隔离、重新直通后，下一次扫描自动使用新清单。仅管理 VM 内可见 GPU，不触碰宿主机隔离卡。
+- 每卡使用独立 NVML worker；单卡缺失、不支持风扇控制或写入失败不会阻断其余卡。
+  每个 worker 最长等待 6 秒，超时卡退避 5 分钟；不复位 GPU，也不改功耗、频率或驱动参数。
+- 保留原 service 和不可变发布目录，使用 drop-in 替换入口，取消失败重启循环和
+  `RemainAfterExit=yes`。开机执行一次，timer 在前次执行结束约 60 秒后再次应用。
+- 设置目标为 100%，分别记录 `target_percent` 与 `reported_percent`。
+  改装风扇可能报告 0；不能据此自动降速或宣称物理风扇确实全速旋转。
+- 无可见 GPU 或部分设备失败会报告降级 / 非零返回，但已成功处理的健康卡保留 100% 目标。
+  不会因为检测失败而自动恢复低速。被动散热卡可能没有可控风扇，需要另行验证机箱风道。
+
+相关文件位于 `docs/notes/scripts/pve-vm/`：
+
+| 文件 | VM 安装位置 |
+| --- | --- |
+| `gpu_fan_policy.py` | `/usr/local/sbin/gpu-fan-policy`，模式 `0755` |
+| `gpu-fan-policy.example.json` | `/etc/vgen/gpu-fans.json`，root 所有，模式 `0600` |
+| `vgen-gpu-fans-adaptive.conf` | `/etc/systemd/system/vgen-gpu-fans.service.d/90-adaptive-policy.conf` |
+| `vgen-gpu-fans.timer` | `/etc/systemd/system/vgen-gpu-fans.timer` |
+
+安装前需备份旧私有配置、现有 unit/drop-in，并核对 NVML 支持。示例 drop-in 假定已有
+`vgen-gpu-fans.service`，不能直接用于没有该基础 unit 的主机。配置会将**所有当前及以后
+加入 VM 的 GPU**视为全速目标；只有明确接受这个策略时才能启用。
+
+```sh
+# 只读预览，不调用 NVML、不写风扇
+gpu-fan-policy --config /etc/vgen/gpu-fans.json --dry-run
+
+# 安装并审核文件后启用（只操作风扇服务，不重启 VM）
+systemctl daemon-reload
+systemd-analyze verify vgen-gpu-fans.service vgen-gpu-fans.timer
+systemctl enable vgen-gpu-fans.service vgen-gpu-fans.timer
+systemctl restart vgen-gpu-fans.service
+systemctl start vgen-gpu-fans.timer
+
+# 只读检查目标；不写风扇或状态文件
+gpu-fan-policy --config /etc/vgen/gpu-fans.json --check
+systemctl list-timers vgen-gpu-fans.timer
+journalctl -u vgen-gpu-fans.service -n 20 --no-pager
+```
+
+正常完成后 service 为 `inactive (dead)`，应检查 `Result=success` 和 timer，而不是添加
+`RemainAfterExit=yes`。状态文件 `/run/gpu-fan-policy.json` 为私有运行态数据，不提交仓库。
+
+本次在线验证：4 张 GPU、8 个控制通道均读回 100% 目标；随后定时执行成功、重启计数归零，
+未重启 VM。实际重新插拔及下次开机验证仍需在维护窗口完成。机箱外接调速风扇不一定连接
+GPU 控制器，**不能认为这份脚本同时控制了外部风扇或替代原厂风道**。
+
+回滚时先停用新增 timer、备份并移走 drop-in，再恢复审核过的旧配置和基础 service 入口。
+恢复前必须把静态 UUID 清单与当前卡核对，不能原样恢复包含已隔离 GPU 的旧清单。
+回滚文件不会主动降低风扇速度；恢复 BIOS 自动风扇控制属于另一项操作，不能通过重启 GPU
+或重载 NVIDIA 驱动来“顺手”完成。
+
+离线测试使用模拟 NVML，不接触真实 GPU：
+
+```sh
+python3 -m unittest discover -s docs/notes/scripts/pve-vm/tests -p 'test_gpu_fan_policy.py' -v
+```
+
+参考：[NVML 风扇控制接口](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceCommands.html)、
+[NVIDIA-SMI 的风扇及限频指标](https://docs.nvidia.com/deploy/nvidia-smi/index.html)。

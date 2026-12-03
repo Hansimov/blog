@@ -1,0 +1,11 @@
+[Unit]
+Description=Reconcile full-speed GPU fan targets for current guest devices
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=vgen-gpu-fans.service
+
+[Install]
+WantedBy=timers.target

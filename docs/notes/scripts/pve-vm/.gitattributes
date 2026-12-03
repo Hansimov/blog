@@ -4,3 +4,4 @@
 *.timer text eol=lf
 *.rules text eol=lf
 *.json text eol=lf
+*.conf text eol=lf
