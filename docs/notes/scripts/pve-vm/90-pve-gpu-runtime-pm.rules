@@ -1,0 +1,4 @@
+# Example for the reviewed CPU1 GPU branch. Keep this list in sync with the
+# local JSON policy after hardware changes. The service validates the complete
+# topology; udev only submits a short, non-blocking service activation request.
+ACTION=="add|bind", SUBSYSTEM=="pci", KERNEL=="0000:3a:00.0|0000:3b:00.0|0000:3c:08.0|0000:3c:10.0|0000:3d:00.0|0000:3d:00.1|0000:3e:00.0|0000:3e:00.1", TEST=="/etc/pve-gpu-runtime-pm.json", RUN+="/usr/bin/systemctl --no-block start pve-gpu-runtime-pm.service"

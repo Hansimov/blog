@@ -109,6 +109,16 @@ require_cmd() {
 	command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
+ensure_gpu_runtime_pm() {
+	local action="${1:-apply}"
+	local policy="${GPU_PM_POLICY:-/etc/pve-gpu-runtime-pm.json}"
+	local tool="${GPU_PM_TOOL:-/usr/local/sbin/pve-gpu-runtime-pm}"
+	[[ -e "$policy" ]] || return 0
+	[[ -x "$tool" ]] || die "runtime-PM policy exists but its helper is missing"
+	timeout --kill-after=2 65 "$tool" "$action" --policy "$policy" --vmid "$VMID" ||
+		die "runtime-PM safety policy failed; inspect the approved PCI topology"
+}
+
 resolve_start_timeout() {
 	local memory_gib
 	local calculated
@@ -987,6 +997,7 @@ production_start() {
 
 	verify_gpu_rom_policy ||
 		die "refusing to start VM ${VMID}: every GPU hostpci entry must explicitly set rombar=0; update GPU_TOOL/configuration first"
+	ensure_gpu_runtime_pm apply
 
 	production_start_count=$((production_start_count + 1))
 	((production_start_count <= MAX_PRODUCTION_STARTS)) ||
@@ -1203,6 +1214,7 @@ main() {
 		"startup request accepted" "" 0 0 0
 
 	if [[ "$DRY_RUN" -eq 1 ]]; then
+		ensure_gpu_runtime_pm plan
 		run_dry_run
 		return 0
 	fi
@@ -1243,6 +1255,8 @@ main() {
 		return 0
 	fi
 
+	[[ "$status" == "stopped" ]] || die "cannot confirm VM ${VMID} is stopped; refusing startup changes"
+	ensure_gpu_runtime_pm apply
 	wait_for_vm_storage
 	load_static_healthy_gpus ||
 		die "static GPU inventory/health discovery failed"

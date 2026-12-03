@@ -1,0 +1,20 @@
+[Unit]
+Description=Keep the approved GPU PCIe branch out of runtime suspend
+After=local-fs.target systemd-udev-trigger.service
+Before=pve-guests.service
+ConditionPathExists=/etc/pve-gpu-runtime-pm.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pve-gpu-runtime-pm apply
+TimeoutStartSec=70
+TimeoutStopSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+# No RemainAfterExit: bind events and the timer must be able to run it again.
+# Do not use ProtectKernelTunables: this service intentionally writes sysfs.
+
+[Install]
+WantedBy=multi-user.target

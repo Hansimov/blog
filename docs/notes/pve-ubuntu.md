@@ -740,6 +740,102 @@ PCI 地址维护例外。新增显卡、换槽后重新枚举、隔离后重新�
 python3 -m unittest discover -s docs/notes/scripts/pve-vm/tests -p 'test_gpu_rombar.py'
 ```
 
+### 局部持久禁用 GPU 分支的运行时休眠
+
+2026-12-03 的一次隔离重启中，故障 3080 已移出 VM，但另一条 CPU1 GPU 分支在启动时
+出现 `D3hot/D3cold -> D0` 恢复失败，随后 QEMU 触发 PCI 中断断言。重启宿主机并对该分支
+设置 `power/control=on` 后，四卡 VM 成功启动并通过轻量 CUDA 验证。由于同时做了宿主机
+重启，**不能据此证明运行时 PM 是唯一根因**，也不能据此解除原故障卡隔离或宣称硬件已修复。
+
+Linux 中 `power/control=on` 表示禁止设备运行时休眠，`auto` 表示允许；它不同于
+`rombar=0`、ASPM，也不禁止正常关机或设备复位。详见
+[内核运行时 PM 文档](https://docs.kernel.org/power/runtime_pm.html)。此策略可能增加空闲功耗与发热。
+
+当前采用**显式、局部、可回滚**的持久策略，而不是给整个宿主机追加
+`pcie_port_pm=off` 或全局禁用所有 VFIO 设备的 D3：
+
+- 本地策略 `/etc/pve-gpu-runtime-pm.json` 明确记录目标 BDF、vendor/device/class 和父子拓扑。
+  示例对应 CPU1 Slot8、Slot9：4 个 GPU/audio function 加 4 个上游桥，共 8 个 function。
+- `pve-gpu-runtime-pm.service` 在开机时、`pve-guests.service` 之前应用；**不启动 VM**，
+  也不改变原有 `onboot` 设置。策略失败会报错，但不会为了保护某个 GPU 而阻止整个 PVE 启动。
+- udev 的 `add/bind` 事件仅异步请求运行同一个服务，不在 udev 中执行耗时 PCI 操作。
+  事件合并时，由约每分钟一次的 timer 再次复核；正常状态为幂等检查，不重复写 sysfs。
+- `qm_gpus.sh --apply` 在静态检测前、VFIO 绑定后及最终配置前同步应用策略；
+  `start_vm101.sh` 在停止状态的启动准备阶段和每次 `qm start` 前再次应用。
+  有策略却缺少 helper、校验或写入失败时拒绝继续，不把 PM 策略错误当作 GPU 故障去隔离更多卡。
+- 两份启动工具传入调用方 VMID；helper 对非策略 VM 直接返回“不适用”，不触碰 PCI 设备。
+  开机服务则只维护本地策略中明确列出的分支。
+- `--dry-run` 只读预览 PM 策略；`--list` 保持只输出 GPU BDF。
+  未安装策略文件的主机保持原有行为。
+
+脚本先验证**完整分支**再写入：预期节点缺失、身份/父子关系改变，或者该分支出现未审核的
+额外端点（包括网卡、存储、新 GPU），均拒绝修改。空的额外桥端口允许存在，但不修改它们。
+更换显卡、调整插槽后必须重新审查 JSON 和 udev 的地址过滤器，不能把示例直接套用到新硬件。
+此机制只写 `power/control`，不做 PCI reset、unbind/rescan，不清除 AER，不改隔离清单。
+
+相关文件位于 `scripts/pve-vm/`：
+
+- `gpu_runtime_pm.py`：`plan` / `check` / `apply` / `restore` 工具。
+- `gpu-runtime-pm.example.json`：仅供核对过拓扑的主机使用的示例，无网络或登录信息。
+- `pve-gpu-runtime-pm.service`、`pve-gpu-runtime-pm.timer`、`90-pve-gpu-runtime-pm.rules`。
+
+安装示例（先备份已有同名文件，再从审核过的文件目录执行；不得盲目覆盖既有策略）：
+
+```sh
+install -m 0755 gpu_runtime_pm.py /usr/local/sbin/pve-gpu-runtime-pm
+install -m 0600 gpu-runtime-pm.example.json /etc/pve-gpu-runtime-pm.json
+# 只读核对所有目标；不一致时先停下审查，不能绕过检查。
+pve-gpu-runtime-pm plan
+install -m 0644 pve-gpu-runtime-pm.service pve-gpu-runtime-pm.timer /etc/systemd/system/
+install -m 0644 90-pve-gpu-runtime-pm.rules /etc/udev/rules.d/
+systemd-analyze verify /etc/systemd/system/pve-gpu-runtime-pm.service /etc/systemd/system/pve-gpu-runtime-pm.timer
+udevadm verify /etc/udev/rules.d/90-pve-gpu-runtime-pm.rules
+systemctl daemon-reload
+udevadm control --reload-rules
+systemctl enable --now pve-gpu-runtime-pm.service pve-gpu-runtime-pm.timer
+pve-gpu-runtime-pm check
+```
+
+还需同步更新 `/root/qm_gpus.sh` 和 `/root/start_vm101.sh`。其他自定义启动工具或手动 `qm start`
+不会执行这两份脚本的同步保护；需要自行在启动前运行 `pve-gpu-runtime-pm apply` 并检查返回码。
+不要为了测试规则在运行中的 GPU 上实际执行 unbind/bind，也不要对全系统执行 `udevadm trigger`。
+`udevadm verify` 不可用的旧系统应先核对 udev 版本，不能用真实设备重绑定代替语法检查。
+
+状态检查：
+
+```sh
+pve-gpu-runtime-pm check
+systemctl is-enabled pve-gpu-runtime-pm.service pve-gpu-runtime-pm.timer
+systemctl list-timers pve-gpu-runtime-pm.timer
+journalctl -u pve-gpu-runtime-pm.service -n 20 --no-pager
+```
+
+service 是不保留 active 状态的 oneshot，成功后 `inactive (dead)` 正常；以 `Result=success`、
+timer 状态及 `check` 为准。在线部署无需重启 VM；本次验证不等于已经验证下一次宿主机开机，
+完整开机顺序留到维护窗口确认。
+
+回滚需先在维护窗口停止策略对应的 VM；下面命令**不会代替你关闭 VM**：
+
+```sh
+qm status 101 # 必须已经 stopped
+systemctl disable --now pve-gpu-runtime-pm.timer pve-gpu-runtime-pm.service
+# 若 .disabled 备份已存在，先审查它，不要覆盖。
+mv -n /etc/udev/rules.d/90-pve-gpu-runtime-pm.rules /etc/udev/rules.d/90-pve-gpu-runtime-pm.rules.disabled
+udevadm control --reload-rules
+mv -n /etc/pve-gpu-runtime-pm.json /etc/pve-gpu-runtime-pm.json.disabled
+pve-gpu-runtime-pm restore --policy /etc/pve-gpu-runtime-pm.json.disabled
+```
+
+`restore` 按子设备到上游的顺序将这 8 个节点设置为 `auto`，即重新允许运行时 PM，
+不是恢复固件或修复显卡。它要求 VM 已停止、service/timer 已禁用、受管理的 udev 规则已移走；
+仍会核对拓扑，不会因回滚而向未知设备写入。移走 JSON 后，两份启动脚本不再启用此局部策略。
+
+离线测试（只操作临时假 PCI 树，无真实 VM / PCI 操作）：
+
+```sh
+python3 -m unittest discover -s docs/notes/scripts/pve-vm/tests -p 'test_gpu_runtime_pm.py' -v
+```
+
 ### 拔卡或调整插槽后重新建立直通配置
 
 硬件位置改变后，应重新读取 PCI 清单。旧 `hostpci*` 可能指向空槽，历史隔离的

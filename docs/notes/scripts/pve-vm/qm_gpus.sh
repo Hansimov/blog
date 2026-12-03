@@ -93,6 +93,16 @@ require_cmd() {
 	command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"
 }
 
+ensure_gpu_runtime_pm() {
+	local action="${1:-apply}"
+	local policy="${GPU_PM_POLICY:-/etc/pve-gpu-runtime-pm.json}"
+	local tool="${GPU_PM_TOOL:-/usr/local/sbin/pve-gpu-runtime-pm}"
+	[[ -e "$policy" ]] || return 0
+	[[ -x "$tool" ]] || die "runtime-PM policy exists but its helper is missing"
+	timeout --kill-after=2 65 "$tool" "$action" --policy "$policy" --vmid "$VMID" >&2 ||
+		die "runtime-PM safety policy failed; inspect the approved PCI topology"
+}
+
 normalize_bdf() {
 	local raw="${1%%,*}"
 
@@ -617,6 +627,7 @@ run_vfio_diagnostics() {
 	mkdir -m 700 "$PROBE_DIR"
 
 	prepare_selected_gpus_for_vfio
+	ensure_gpu_runtime_pm apply
 	remaining=("${selected_gpus[@]}")
 	if [[ ${#remaining[@]} -eq 0 ]]; then
 		log "No GPU candidates remain after static and VFIO binding checks"
@@ -1025,6 +1036,16 @@ main() {
 			;;
 	esac
 
+	if [[ "$MODE" == "apply" ]]; then
+		status="$(vm_status || true)"
+		[[ "$status" == "stopped" ]] || die "VM ${VMID} must be confirmed stopped before applying GPU changes"
+		mkdir -p -m 700 "$STATE_DIR"
+		exec 7>"$CONFIG_LOCK_FILE"
+		flock -n 7 || die "another GPU configuration job is active for VM ${VMID}"
+		ensure_gpu_runtime_pm apply
+	elif [[ "$MODE" == "dry-run" ]]; then
+		ensure_gpu_runtime_pm plan
+	fi
 	load_current_hostpci
 	select_gpus || die "one or more explicitly requested GPUs failed health policy"
 
@@ -1039,16 +1060,10 @@ main() {
 			log "Dry-run performs static checks only; lightweight VFIO realization is not executed"
 			;;
 		apply)
-			status="$(vm_status || true)"
-			[[ "$status" != "running" ]] ||
-				die "VM ${VMID} is running; stop it before applying GPU changes"
-			mkdir -p -m 700 "$STATE_DIR"
-			exec 7>"$CONFIG_LOCK_FILE"
-			flock -n 7 ||
-				die "another GPU configuration job is active for VM ${VMID}"
 			if [[ "$VFIO_PROBE" -eq 1 ]]; then
 				run_vfio_diagnostics
 			fi
+			ensure_gpu_runtime_pm apply
 			print_plan
 			apply_config
 			;;
