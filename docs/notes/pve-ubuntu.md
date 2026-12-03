@@ -811,8 +811,9 @@ journalctl -u pve-gpu-runtime-pm.service -n 20 --no-pager
 ```
 
 service 是不保留 active 状态的 oneshot，成功后 `inactive (dead)` 正常；以 `Result=success`、
-timer 状态及 `check` 为准。在线部署无需重启 VM；本次验证不等于已经验证下一次宿主机开机，
-完整开机顺序留到维护窗口确认。
+timer 状态及 `check` 为准。在线部署无需重启 VM。随后在一次授权的普通宿主机重启中，已验证
+开机服务自动执行、8 个目标 function 保持 `on`，并通过正常脚本恢复四卡 VM。原有 VM `onboot`
+策略未改变；这不是外接电源冷断电测试，也不能证明所有掉卡根因已排除。
 
 回滚需先在维护窗口停止策略对应的 VM；下面命令**不会代替你关闭 VM**：
 

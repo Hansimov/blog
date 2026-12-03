@@ -339,8 +339,9 @@ journalctl -u vgen-gpu-fans.service -n 20 --no-pager
 正常完成后 service 为 `inactive (dead)`，应检查 `Result=success` 和 timer，而不是添加
 `RemainAfterExit=yes`。状态文件 `/run/gpu-fan-policy.json` 为私有运行态数据，不提交仓库。
 
-本次在线验证：4 张 GPU、8 个控制通道均读回 100% 目标；随后定时执行成功、重启计数归零，
-未重启 VM。实际重新插拔及下次开机验证仍需在维护窗口完成。机箱外接调速风扇不一定连接
+本次在线部署验证：4 张 GPU、8 个控制通道均读回 100% 目标；定时执行成功、重启计数归零，
+部署本身未重启 VM。随后另经授权完成普通 PVE 重启和脚本启动 VM，确认风扇开机及定时策略
+自动生效。实际重新插拔仍未测试。机箱外接调速风扇不一定连接
 GPU 控制器，**不能认为这份脚本同时控制了外部风扇或替代原厂风道**。
 
 回滚时先停用新增 timer、备份并移走 drop-in，再恢复审核过的旧配置和基础 service 入口。
