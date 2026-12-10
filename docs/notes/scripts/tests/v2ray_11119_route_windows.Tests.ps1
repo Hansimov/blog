@@ -102,6 +102,122 @@ Describe 'Windows 11119 production rollback' {
     }
 }
 
+Describe 'Atomic config replacement on NTFS' {
+    BeforeEach {
+        $parent = New-PrivateDirectory $TestDrive
+        $scratch = New-PrivateDirectory $parent
+        $localService = [Security.Principal.SecurityIdentifier]'S-1-5-19'
+        $networkService = [Security.Principal.SecurityIdentifier]'S-1-5-20'
+        $parentAcl = [IO.Directory]::GetAccessControl($parent)
+        $parentAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $localService,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
+        [IO.Directory]::SetAccessControl($parent,$parentAcl)
+        $ConfigPath = Join-Path $parent 'config.json'
+        $oldBytes = [byte[]](1,2,3)
+        $newBytes = [byte[]](4,5,6)
+        [IO.File]::WriteAllBytes($ConfigPath,$oldBytes)
+        $fixtureAcl = [IO.File]::GetAccessControl($ConfigPath)
+        $fixtureAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $networkService,'ReadAttributes','Allow'))
+        $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $fixtureAcl.SetOwner($userSid)
+        $fixtureAcl.SetGroup($userSid)
+        [IO.File]::SetAccessControl($ConfigPath,$fixtureAcl)
+        $parts = [Security.AccessControl.AccessControlSections]'Access, Owner, Group'
+        $before = Get-RouteFileSddl ([IO.File]::GetAccessControl($ConfigPath,$parts))
+    }
+    It 'retains owner, group, explicit permissions and inherited service access across apply and rollback' {
+        $sample = Join-Path $scratch 'scratch-sample'
+        [IO.File]::WriteAllBytes($sample,$newBytes)
+        ((Get-RouteFileSddl ([IO.File]::GetAccessControl($sample,$parts))) -ceq $before) | Should Be $false
+        Install-Bytes $newBytes $oldBytes
+        (Test-RouteFileState $ConfigPath $newBytes $before) | Should Be $true
+        $installed = [IO.File]::GetAccessControl($ConfigPath,$parts)
+        $installed.AreAccessRulesProtected | Should Be $false
+        $rules = $installed.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+        @($rules | Where-Object { $_.IdentityReference -eq $localService -and $_.IsInherited }).Count | Should Be 1
+        @($rules | Where-Object { $_.IdentityReference -eq $networkService -and !$_.IsInherited }).Count | Should Be 1
+        Install-Bytes $oldBytes $newBytes
+        (Test-RouteFileState $ConfigPath $oldBytes $before) | Should Be $true
+    }
+    It 'retains a protected DACL with only explicit entries' {
+        $acl = [IO.File]::GetAccessControl($ConfigPath)
+        $acl.SetAccessRuleProtection($true,$true)
+        [IO.File]::SetAccessControl($ConfigPath,$acl)
+        $protected = Get-RouteFileSddl ([IO.File]::GetAccessControl($ConfigPath,$parts))
+        Install-Bytes $newBytes $oldBytes
+        (Test-RouteFileState $ConfigPath $newBytes $protected) | Should Be $true
+        ([IO.File]::GetAccessControl($ConfigPath)).AreAccessRulesProtected | Should Be $true
+    }
+    It 'handles a real unprotected NTFS descriptor without SE_DACL_AUTO_INHERITED' {
+        # File.SetAccessControl automatically adds AI; use the kernel handle to
+        # reproduce an older descriptor with the same inherited and explicit ACEs.
+        if (!('RouteFixtureKernelDacl' -as [type])) {
+            Add-Type @'
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class RouteFixtureKernelDacl {
+    [DllImport("advapi32.dll", SetLastError=true)]
+    public static extern bool SetKernelObjectSecurity(SafeFileHandle handle, int info, byte[] security);
+}
+'@
+        }
+        $acl = [IO.File]::GetAccessControl($ConfigPath,$parts)
+        $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
+        $raw.SetFlags($raw.ControlFlags -band (-bnot [Security.AccessControl.ControlFlags]::DiscretionaryAclAutoInherited))
+        $descriptor = [byte[]]::new($raw.BinaryLength)
+        $raw.GetBinaryForm($descriptor,0)
+        $handle = [IO.FileStream]::new($ConfigPath,'Open',[Security.AccessControl.FileSystemRights]::ChangePermissions,
+            'ReadWrite',1,[IO.FileOptions]::None)
+        try { [RouteFixtureKernelDacl]::SetKernelObjectSecurity($handle.SafeFileHandle,4,$descriptor) | Should Be $true }
+        finally { $handle.Dispose() }
+        $acl = [IO.File]::GetAccessControl($ConfigPath,$parts)
+        $acl.GetSecurityDescriptorSddlForm('Access').StartsWith('D:(') | Should Be $true
+        (Get-RouteFileSddl $acl) | Should Be $before
+        Install-Bytes $newBytes $oldBytes
+        (Test-RouteFileState $ConfigPath $newBytes $before) | Should Be $true
+        ([IO.File]::GetAccessControl($ConfigPath)).AreAccessRulesProtected | Should Be $false
+    }
+    It 'keeps the original config and permissions on a sharing violation' {
+        $readLock = [IO.File]::Open($ConfigPath,'Open','Read','Read')
+        try { { Install-Bytes $newBytes $oldBytes } | Should Throw } finally { $readLock.Dispose() }
+        (Test-RouteFileState $ConfigPath $oldBytes $before) | Should Be $true
+        @(Get-ChildItem -LiteralPath $parent -Force -Filter '.v2ray-route-*').Count | Should Be 0
+    }
+    It 'restores the displaced file if post-install verification fails' {
+        Mock Test-RouteFileState { $false } -ParameterFilter { $Bytes[0] -eq 4 }
+        { Install-Bytes $newBytes $oldBytes } | Should Throw 'failed verification'
+        (Test-RouteFileState $ConfigPath $oldBytes $before) | Should Be $true
+        @(Get-ChildItem -LiteralPath $parent -Force -Filter '.v2ray-route-*').Count | Should Be 0
+    }
+    It 'restores an external content and ACL edit that won the race just before replacement' {
+        Mock Test-RouteFileState {
+            [IO.File]::WriteAllBytes($Path,[byte[]](9,9))
+            $acl = [IO.File]::GetAccessControl($Path)
+            $acl.SetAccessRuleProtection($true,$true)
+            [IO.File]::SetAccessControl($Path,$acl)
+            $true
+        } -ParameterFilter { $Bytes[0] -eq 1 }
+        { Install-Bytes $newBytes $oldBytes } | Should Throw 'changed during replacement'
+        ([IO.File]::ReadAllBytes($ConfigPath) -join ',') | Should Be '9,9'
+        ([IO.File]::GetAccessControl($ConfigPath)).AreAccessRulesProtected | Should Be $true
+    }
+    It 'keeps a later external edit and retains the previous file when rollback would overwrite it' {
+        $oldBytes = [byte[]](11,12)
+        $newBytes = [byte[]](14,15)
+        [IO.File]::WriteAllBytes($ConfigPath,$oldBytes)
+        Mock Test-RouteFileState {
+            [IO.File]::WriteAllBytes($Path,[byte[]](7,7))
+            $false
+        } -ParameterFilter { $Bytes[0] -eq 14 }
+        { Install-Bytes $newBytes $oldBytes } | Should Throw 'retained alongside'
+        ([IO.File]::ReadAllBytes($ConfigPath) -join ',') | Should Be '7,7'
+        $retained = @(Get-ChildItem -LiteralPath $parent -Force -Filter '.v2ray-route-*.previous')
+        $retained.Count | Should Be 1
+        (Test-RouteFileState $retained[0].FullName $oldBytes $before) | Should Be $true
+    }
+}
+
 Describe 'Windows service listener ownership' {
     BeforeEach {
         $install = Join-Path $TestDrive 'service fixture'

@@ -309,11 +309,90 @@ function Test-Candidate([string]$Json, [string]$Scratch) {
     } finally { Stop-Instance $proc; $proc.Dispose() }
 }
 
-function Install-Bytes([byte[]]$Bytes, [string]$Scratch) {
-    $stage = Join-Path $Scratch 'install.json'
-    [IO.File]::WriteAllBytes($stage,$Bytes)
-    # ReplaceFile retains the destination file's ACL. Scratch resides on the same volume.
-    [IO.File]::Replace($stage,$ConfigPath,[System.Management.Automation.Language.NullString]::Value)
+function Get-RouteFileSddl($Security, [Security.AccessControl.AccessControlSections]$Sections = 'Access, Owner, Group') {
+    # Windows can recompute SE_DACL_AUTO_INHERITED when persisting an
+    # otherwise identical descriptor. Keep DACL protection and every ACE flag.
+    $raw = [Security.AccessControl.RawSecurityDescriptor]::new($Security.GetSecurityDescriptorBinaryForm(),0)
+    $raw.SetFlags($raw.ControlFlags -band (-bnot [Security.AccessControl.ControlFlags]::DiscretionaryAclAutoInherited))
+    $raw.GetSddlForm($Sections)
+}
+
+function Copy-RouteFileSecurity([string]$Path, $Security) {
+    $sections = [Security.AccessControl.AccessControlSections]'Access, Owner, Group'
+    $current = [IO.File]::GetAccessControl($Path,$sections)
+    $different = [Security.AccessControl.AccessControlSections]::None
+    foreach ($part in 'Access','Owner','Group') {
+        if ((Get-RouteFileSddl $current $part) -cne (Get-RouteFileSddl $Security $part)) {
+            $different = $different -bor [Security.AccessControl.AccessControlSections]$part
+        }
+    }
+    if ($different) {
+        $current.SetSecurityDescriptorBinaryForm($Security.GetSecurityDescriptorBinaryForm(),$different)
+        [IO.File]::SetAccessControl($Path,$current)
+        $current = [IO.File]::GetAccessControl($Path,$sections)
+    }
+    if ((Get-RouteFileSddl $current) -cne (Get-RouteFileSddl $Security)) {
+        Stop-RouteAction 'Could not reproduce the config owner, group and access rules.'
+    }
+}
+
+function Test-RouteFileState([string]$Path, [byte[]]$Bytes, [string]$Sddl) {
+    $sections = [Security.AccessControl.AccessControlSections]'Access, Owner, Group'
+    [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals([IO.File]::ReadAllBytes($Path),$Bytes) -and
+        (Get-RouteFileSddl ([IO.File]::GetAccessControl($Path,$sections))) -ceq $Sddl
+}
+
+function Install-Bytes([byte[]]$Bytes, [byte[]]$Expected) {
+    $directory = [IO.Path]::GetDirectoryName($ConfigPath)
+    $name = '.v2ray-route-' + [guid]::NewGuid().ToString('N')
+    $stage = Join-Path $directory ($name + '.tmp')
+    $previous = Join-Path $directory ($name + '.previous')
+    $sections = [Security.AccessControl.AccessControlSections]'Access, Owner, Group'
+    $security = [IO.File]::GetAccessControl($ConfigPath,$sections)
+    $sddl = Get-RouteFileSddl $security
+    $equal = [Collections.StructuralComparisons]::StructuralEqualityComparer
+    $created = $false
+    try {
+        # Set the ACL on an empty sibling. NTFS derives inherited ACEs from the
+        # staging parent, and ReplaceFile can carry those ACEs to the target.
+        $empty = [IO.File]::Open($stage,'CreateNew','Write','None')
+        $created = $true
+        $empty.Dispose()
+        Copy-RouteFileSecurity $stage $security
+        [IO.File]::WriteAllBytes($stage,$Bytes)
+        if (!(Test-RouteFileState $ConfigPath $Expected $sddl)) {
+            Stop-RouteAction 'The config or its permissions changed during staging.'
+        }
+        $displaced = $null
+        $priorBytes = $null
+        [IO.File]::Replace($stage,$ConfigPath,$previous)
+        try {
+            # Check the file actually displaced by ReplaceFile as well as the
+            # installed target; an external writer does not hold our tool mutex.
+            $displaced = [IO.File]::GetAccessControl($previous,$sections)
+            $priorBytes = [IO.File]::ReadAllBytes($previous)
+            if (!$equal.Equals($priorBytes,$Expected) -or (Get-RouteFileSddl $displaced) -cne $sddl) {
+                Stop-RouteAction 'The config or its permissions changed during replacement.'
+            }
+            if (!(Test-RouteFileState $ConfigPath $Bytes $sddl)) {
+                Stop-RouteAction 'Installed config bytes or permissions failed verification.'
+            }
+        } catch {
+            $failure = $_
+            if (!$displaced -or $null -eq $priorBytes -or !$equal.Equals([IO.File]::ReadAllBytes($ConfigPath),$Bytes)) {
+                Stop-RouteAction "Replacement could not be verified. The previous config is retained alongside it as $name.previous."
+            }
+            [IO.File]::Replace($previous,$ConfigPath,[System.Management.Automation.Language.NullString]::Value)
+            Copy-RouteFileSecurity $ConfigPath $displaced
+            if (!$equal.Equals([IO.File]::ReadAllBytes($ConfigPath),$priorBytes)) {
+                Stop-RouteAction 'The previous configuration failed restoration verification.'
+            }
+            throw $failure
+        }
+        [IO.File]::Delete($previous)
+    } finally {
+        if ($created) { [IO.File]::Delete($stage) }
+    }
 }
 
 function Switch-LiveRoute([byte[]]$Original, [byte[]]$Changed, [string]$Scratch, [int]$ExpectedOwner,
@@ -331,7 +410,7 @@ function Switch-LiveRoute([byte[]]$Original, [byte[]]$Changed, [string]$Scratch,
     Write-Host ('Private backup: %LOCALAPPDATA%\{0}\config_vmiss.json.bak' -f [IO.Path]::GetFileName($backupDirectory))
     $replacement = $null
     try {
-        Install-Bytes $Changed $Scratch
+        Install-Bytes $Changed $Original
         try {
             if ($ExpectedServicePath) {
                 Restart-ManagedRoute $ExpectedServicePath
@@ -343,7 +422,7 @@ function Switch-LiveRoute([byte[]]$Original, [byte[]]$Changed, [string]$Scratch,
             Test-RouteHealth 11119 $Scratch
         } catch {
             $cause = $_.Exception.Message
-            Install-Bytes $Original $Scratch
+            Install-Bytes $Original $Changed
             if ($ExpectedServicePath) {
                 Restart-ManagedRoute $ExpectedServicePath
             } else {
@@ -409,7 +488,7 @@ function Invoke-WindowsRoute {
         Write-Host "Active route: $route."
     } finally {
         if ($scratch) {
-            foreach ($name in 'candidate.json','probe.json','synthetic-upload.bin','install.json') {
+            foreach ($name in 'candidate.json','probe.json','synthetic-upload.bin') {
                 [IO.File]::Delete((Join-Path $scratch $name))
             }
             [IO.Directory]::Delete($scratch)

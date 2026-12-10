@@ -1,5 +1,48 @@
 # VSCode 常见问题
 
+## Windows 更新缓慢或出现 `ERR_CONTENT_LENGTH_MISMATCH`
+
+在命令面板运行 `Developer: Open Logs Folder`，打开本次启动的日志目录。在有 Remote-SSH 窗口时，查看 Windows 本机的日志和扩展视图里的“本地 - 已安装”。
+
+| 更新对象 | 查看日志 | 如何确认进度 |
+| --- | --- | --- |
+| VS Code 本体 | `main.log` | 查找 `update#setState`。安装包写入期间的 `ERR_CONTENT_LENGTH_MISMATCH` 表示实际收到的响应体长度与声明不符。记录当次下载的主机和时间。 |
+| Codex 扩展 `openai.chatgpt` | `sharedprocess.log`，必要时查 `network-shared.log` | 核对 `Getting Manifest`、`Installing extension`、`Extension signature verification result` 和 `Extension installed successfully` 的时间差。版本清单很快返回，而签名校验迟迟未开始时，优先测 VSIX 下载。 |
+
+### 用同一份文件比较线路
+
+从官方更新 feed 的 `url` 或 Marketplace 的当前 Windows 平台包取得下载地址。在 PowerShell 为直连和候选代理各取同一段数据。本体与扩展可能使用不同的 CDN，需要各测一次。
+
+```powershell
+$assetUrl = Read-Host '官方安装包或 VSIX 的下载 URL'
+$proxyUrl = Read-Host '候选 HTTP 代理 URL'
+$sample = @('--silent', '--show-error', '--location', '--range', '0-4194303',
+            '--max-time', '20', '--max-filesize', '4194304', '--output', 'NUL',
+            '--write-out', "HTTP %{http_code}  %{size_download} bytes  %{speed_download} B/s  %{time_total}s\n")
+curl.exe @sample --noproxy '*' $assetUrl
+curl.exe @sample --proxy $proxyUrl --noproxy '_' $assetUrl
+```
+
+对照返回 `206` 且接收字节数相同的结果。若得到 `200`，该地址可能忽略 Range，可改测其重定向后的官方 CDN 地址。一次实测中，同一份 Codex VSIX 在原代理上约 50 kB/s，另一条线路完整下载约 8.7 MB/s。将更新域名按实测分流后，Codex 登录与模型请求仍可沿用原出口。[VS Code 官方网络域名说明](https://code.visualstudio.com/docs/setup/network)
+
+### 校验下载并应用更新
+
+- **本体。** 先用 `code --version` 查看已安装的 commit 和架构。稳定版 Windows x64 系统安装的 feed 为 `https://update.code.visualstudio.com/api/update/win32-x64/stable/<installed-commit>`，x64 用户安装使用 `win32-x64-user`。如需手动下载，使用 feed 返回的 `url`，将完整包保存到单独文件，避开后台更新器正在写入的 `.tmp`。用 `Get-FileHash -Algorithm SHA256` 与同一次返回的 `sha256hash` 比对，再用 `Get-AuthenticodeSignature` 确认状态为 `Valid`、签名者为 `Microsoft Corporation`。待各窗口任务结束，再通过更新菜单重启或运行匹配的安装程序。[微软 Windows 安装说明](https://code.visualstudio.com/docs/setup/windows)
+- **扩展。** 通过本地扩展视图更新，再在 `sharedprocess.log` 确认 `openai.chatgpt` 的签名结果为 `Success` 且安装成功。离线安装时从 Marketplace 取同一版本、同一平台的 `VSIXPackage` 和 `VsixSignature`，用 VS Code 随附的 `vsce-sign.exe verify --package <包.vsix> --signaturearchive <签名归档>` 校验。退出码为 0 且包内 `extension.vsixmanifest` 的发布者、版本和平台匹配后，可在本地 Windows 终端运行 `code --install-extension <包.vsix>`。工作中的窗口可能继续运行旧版，待任务完成后执行 `Developer: Reload Window` 加载新版。[微软扩展管理说明](https://code.visualstudio.com/docs/configure/extensions/extension-marketplace)
+
+### Windows V2Ray 的域名分流
+
+仓库脚本适用于 Windows V2Ray 5 的双代理配置。VS Code 继续连接本机 HTTP 入口 `11119`，本体更新服务及其下载域名走直连，Marketplace 和 Codex 扩展的两个资源域名走本机 HTTP 代理 `11111`。Codex 登录和模型请求按原有规则转发。若 `11119` 入站配置了 tag，规则仅匹配该入口。若未配置 tag，同一实例的其他入站也会对这五个域名分流。SSH 服务器使用自身的代理配置。[Windows V2Ray 更新分流脚本](https://github.com/Hansimov/blog/blob/main/docs/notes/scripts/v2ray_vscode_updates_windows.ps1)
+
+```powershell
+$config = Read-Host 'Windows V2Ray 实例正在使用的配置文件路径'
+$script = '.\docs\notes\scripts\v2ray_vscode_updates_windows.ps1'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script status -ConfigPath $config
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script test -ConfigPath $config
+```
+
+确认候选配置通过后，用 `stage` 备份并写入规则。等使用该代理的任务空闲，再重载对应的 V2Ray 实例并复测下载。要撤回此分流，使用 `unstage` 后再重载该实例。
+
 ## Remote SSH - 卡在 Download VSCode Server
 
 ```sh
