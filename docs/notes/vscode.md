@@ -47,6 +47,73 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script test -ConfigPath
 
 一次实际故障中，之前保存的分流一直等着代理重载。原生更新器平均约 29 KiB/s；完整 443 MiB 的 Windows 扩展包经快线用时约 44 秒。确认分流生效后，从原入口读取同一文件的 16 MiB 用时 5.8 秒。更新完成后，正在工作的旧扩展进程可以等本轮任务结束，再通过 `Developer: Reload Window` 加载已安装的新版。
 
+## Remote-SSH 窗口更新 Codex 扩展很慢
+
+打开扩展视图，确认显示「正在安装」的是 SSH 主机下的 Codex。在远端终端检查 `~/.vscode-server/data/logs/<启动时间>/remoteagent.log`，搜索 `openai.chatgpt`。如果日志出现 `Extension is already requested to install`，说明已有同一扩展的安装任务。间隔十几秒查看远端 `~/.vscode-server/data/CachedExtensionVSIXs/` 中正在写入的临时文件，两次大小之差除以秒数即为更新器的实际下载速度。[VS Code 的远端扩展管理说明](https://code.visualstudio.com/docs/remote/ssh#_managing-extensions)
+
+在同一台 SSH 主机上，通过各个候选代理测同一版本、同一平台的官方 VSIX。Linux x64 和 Windows x64 的包不同。一次实测中，远端更新器只收到约 28 KiB/s，而该主机的 `11111` 用 72 秒取回了 452,044,541 字节的 Linux x64 包。判断时要看收到的数据量和传输时间，首字节很快的连接也可能在下载大包时很慢。
+
+### 在远端 V2Ray 4 上给 Marketplace 分流
+
+以下配置适用于远端 VS Code Server 使用 HTTP `11119`，且同一台 Linux 主机的 HTTP `11111` 已实测能更快下载扩展的情形。规则只匹配 `marketplace.visualstudio.com`、`openai.gallery.vsassets.io` 和 `openai.gallerycdn.vsassets.io`，它们通过独立的 HTTP 出站访问 `127.0.0.1:11111`。若 `11119` 有独立入站标签，规则仅对该标签生效。若无标签，同一 V2Ray 实例的其他入站对这三个域名也会分流。[Linux Marketplace 分流脚本](https://github.com/Hansimov/blog/blob/main/docs/notes/scripts/pve-vm/v2ray_vscode_marketplace.py)
+
+先以 `ss -lntp` 找出监听远端 `11119` 的 PID，再用 `systemctl show <服务名> -p MainPID -p ExecStart` 核对服务、二进制和实际配置路径。下例适用于 Ubuntu、GNU coreutils 和单一 JSON 配置文件。将已审阅的脚本放到只有管理员可写的位置。按查到的值修改变量，在远端 root Bash 执行。重启此实例会使经它建立的连接短暂重连。
+
+```bash
+(
+  set -eu
+  unit=v2ray@new.service
+  cfg=/usr/local/etc/v2ray/new.json
+  bin=/usr/local/bin/v2ray
+  helper=/usr/local/sbin/v2ray_vscode_marketplace.py
+  wait_ready() {
+    local pid attempt
+    for attempt in {1..50}; do
+      pid=$(systemctl show --property=MainPID --value "$unit")
+      if [[ $pid =~ ^[1-9][0-9]*$ ]] && ss -H -lntp 'sport = :11119' | grep -Fq "pid=$pid,"; then
+        return 0
+      fi
+      sleep 0.2
+    done
+    return 1
+  }
+  exec 9>/run/lock/v2ray-11119-route.lock
+  flock -n 9
+  test -f "$cfg"
+  test ! -L "$cfg"
+  systemctl is-active --quiet "$unit"
+  wait_ready
+  python3 "$helper" status --config "$cfg"
+  work=$(mktemp -d -- "$(dirname "$cfg")/.vscode-marketplace.XXXXXXXX")
+  cp --preserve=all -- "$cfg" "$work/original.json"
+  printf 'Private backup: %s\n' "$work/original.json"
+  python3 "$helper" enable --config "$work/original.json" --output "$work/candidate.json"
+  if cmp -s -- "$cfg" "$work/candidate.json"; then exit 0; fi
+  "$bin" -test -config "$work/candidate.json"
+  cp --attributes-only --preserve=mode,ownership,xattr -- "$cfg" "$work/candidate.json"
+  cmp -s -- "$cfg" "$work/original.json"
+  mv -T -- "$work/candidate.json" "$cfg"
+  if ! systemctl restart "$unit" || ! wait_ready; then
+    cp --preserve=all -- "$work/original.json" "$work/restore.json"
+    mv -T -- "$work/restore.json" "$cfg"
+    systemctl restart "$unit"
+    wait_ready
+    exit 1
+  fi
+)
+```
+
+部署后，用 `ss -lntp` 确认原入口已恢复监听，再从远端的 `11119` 读取同一份 VSIX 的前几个 MiB，按实际读取字节数计时。开启访问日志时，可在 `11119` 所属服务的日志中确认 CDN 请求命中 `vscode-marketplace-http-11111`，并在 `11111` 的日志中找到同一时刻的 CDN 连接。需要撤销规则时，将上述 `enable` 改成 `disable` 后重新执行，后续独立修改的配置也会保留。
+
+上述故障修复后，远端 `11119` 返回 HTTP `206`，5.73 秒读完 8 MiB，逐字节核对与已验签安装包一致。两个代理服务的日志均记录了该次 CDN 请求。远端 VS Code 日志也确认了原窗口发起的更新通过验签并安装成功。
+
+在远端扩展视图继续更新，核对 `remoteagent.log` 中该版本的签名校验结果 `Success` 和 `Extension installed successfully`。手工下载时，从 Marketplace 取匹配版本和平台的 `VSIXPackage`、`VsixSignature`，先用当前运行的 VS Code Server 随附的 Linux 工具验签。下例中的 `server_dir` 指当前 commit 的 Server 安装目录。验签退出码应为 0，同时核对包内 `extension.vsixmanifest` 的发布者、版本和目标平台。若活动窗口仍在使用旧版，等任务结束后，在那个 SSH 窗口执行一次 `Developer: Reload Window` 加载新版。
+
+```sh
+"$server_dir/node_modules/@vscode/vsce-sign/bin/vsce-sign" verify \
+  --package ./codex.vsix --signaturearchive ./signature.zip
+```
+
 ## Remote SSH - 卡在 Download VSCode Server
 
 ```sh
