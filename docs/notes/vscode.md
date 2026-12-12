@@ -41,7 +41,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script status -ConfigPa
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script test -ConfigPath $config
 ```
 
-确认候选配置通过后，用 `stage` 备份并写入规则。等使用该代理的任务空闲，再重载对应的 V2Ray 实例并复测下载。要撤回此分流，使用 `unstage` 后再重载该实例。
+确认候选配置通过后，用 `stage` 备份并写入规则。`status` 中的 `On-disk update routing: enabled` 表示文件已写好。如果监听进程的启动命令明确指定该配置，脚本还会对照进程启动和配置写入时间。看到 `Reload pending` 时，先让运行实例加载配置。使用本站双服务安装方式的 Windows 主机，可在现有连接允许短暂重连时，用管理员 PowerShell 执行 `Restart-Service -Name V2Ray11119`。单独重启 VS Code 只会让编辑器重新连接当前代理。要撤回分流，使用 `unstage` 后再重载对应实例。
+
+验证时，仍从 VS Code 使用的 `11119` 入口下载同一个 Marketplace 包的一个区间，确认返回 `206` 和请求的字节数。查两端 V2Ray 访问日志：`11119` 上该 CDN 请求应命中 `vscode-marketplace-http-11111`，`11111` 随后应出现相同 CDN 主机的连接。最后在 VS Code 的 `sharedprocess.log` 核对扩展签名校验成功和安装完成两条记录。
+
+一次实际故障中，之前保存的分流一直等着代理重载。原生更新器平均约 29 KiB/s；完整 443 MiB 的 Windows 扩展包经快线用时约 44 秒。确认分流生效后，从原入口读取同一文件的 16 MiB 用时 5.8 秒。更新完成后，正在工作的旧扩展进程可以等本轮任务结束，再通过 `Developer: Reload Window` 加载已安装的新版。
 
 ## Remote SSH - 卡在 Download VSCode Server
 

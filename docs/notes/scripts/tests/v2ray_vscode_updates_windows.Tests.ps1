@@ -106,3 +106,40 @@ Describe 'Offline update route file staging' {
         @(Get-ChildItem -LiteralPath $TestDrive -Recurse -Filter '*.bak').Count | Should Be $before
     }
 }
+
+Describe 'HTTP 11119 listener and on-disk update status' {
+    BeforeEach {
+        $statusFile = Join-Path $TestDrive 'my config.json'
+        [IO.File]::WriteAllText($statusFile,'{}')
+        $writtenUtc = [IO.File]::GetLastWriteTimeUtc($statusFile)
+        $native = Join-Path $TestDrive 'v2ray.exe'
+        $sample = [pscustomobject]@{
+            ExecutablePath=$native
+            CommandLine=('"{0}" run --config="{1}"' -f $native,$statusFile)
+            CreationDate=$writtenUtc.AddHours(-1)
+        }
+        Mock Get-ListenerOwner { 6240 }
+        Mock Get-CimInstance { $sample }
+    }
+    It 'reports a pending reload only for a newer file matched to the listener' {
+        $status = Get-UpdateListenerStatus $statusFile
+        $status | Should Match 'PID 6240 started'
+        $status | Should Match 'Reload pending'
+        $sample.CreationDate = $writtenUtc.AddHours(1)
+        $status = Get-UpdateListenerStatus $statusFile
+        $status | Should Match 'Verify the live route with a download'
+        $status | Should Not Match 'Reload pending'
+    }
+    It 'leaves a different or ambiguously named configuration unverified' {
+        foreach ($command in @(
+                ('"{0}" run --config="{1}.other"' -f $native,$statusFile),
+                ('"{0}" run --config="my config.json"' -f $native))) {
+            $sample.CommandLine = $command
+            (Get-UpdateListenerStatus $statusFile) | Should Match '^Runtime: unverified'
+        }
+    }
+    It 'keeps on-disk status usable when process details are unavailable' {
+        Mock Get-CimInstance { throw 'Access denied' }
+        (Get-UpdateListenerStatus $statusFile) | Should Match '^Runtime: unverified'
+    }
+}

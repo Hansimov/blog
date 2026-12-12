@@ -7,7 +7,9 @@ Pass the config of the V2Ray 5 instance serving loopback HTTP 11119. A tagged
 HTTP inbound limits the rules to that inbound. For an untagged inbound the five
 exact hostnames apply to all inbounds of this instance.
 
-status reads the on-disk settings. test validates the enable candidate with
+status reads the on-disk settings and compares the file timestamp with the
+HTTP 11119 listener's startup when its command explicitly names that file.
+test validates the enable candidate with
 v2ray test. stage and unstage validate and atomically replace the on-disk
 config, saving a private byte-for-byte backup first. Restart or reload this
 instance separately at a convenient time to activate the on-disk configuration.
@@ -34,6 +36,26 @@ function Test-UpdateFields($Actual, $Expected) {
             (ConvertTo-Json -InputObject $field.Value -Compress -Depth 10)) { return $false }
     }
     return $true
+}
+
+function Get-UpdateListenerStatus([string]$ConfigPath) {
+    $unknown = 'Runtime: unverified. Could not match the HTTP 11119 listener to this config.'
+    try {
+        $owner = Get-ListenerOwner @(11119)
+        if (!$owner) { return $unknown }
+        $listener = Get-CimInstance Win32_Process -Filter "ProcessId=$owner" -ErrorAction Stop
+        if (!$listener.CreationDate -or !$listener.ExecutablePath -or
+            [IO.Path]::GetFileName($listener.ExecutablePath) -ine 'v2ray.exe' -or
+            !(Test-AbsoluteLauncher $listener $listener.ExecutablePath $ConfigPath)) { return $unknown }
+        $written = (Get-Item -LiteralPath $ConfigPath -ErrorAction Stop).LastWriteTimeUtc
+        $started = $listener.CreationDate.ToUniversalTime()
+        if ((Get-ListenerOwner @(11119)) -ne $owner) { return $unknown }
+        $times = 'HTTP 11119 PID {0} started {1:u}. Config last written {2:u}.' -f $owner,$started,$written
+        if ($written -gt $started) {
+            return "$times Disk config changed after startup. Reload pending unless applied separately. Reload when idle and verify with a download."
+        }
+        return "$times Verify the live route with a download."
+    } catch { return $unknown }
 }
 
 function Set-UpdateRoutes($Config, [string]$Action) {
@@ -126,6 +148,7 @@ function Invoke-UpdateRoutes {
         $state = if ($result.Enabled) { 'enabled' } else { 'disabled' }
         if ($Action -eq 'status' -or (!$result.Changed -and $Action -ne 'test')) {
             Write-Host "On-disk update routing: $state. Scope: $($result.Scope)."
+            if ($Action -eq 'status') { Write-Host (Get-UpdateListenerStatus $ConfigPath) }
             return
         }
         $Binary = (Get-Item -LiteralPath $Binary -ErrorAction Stop).FullName
